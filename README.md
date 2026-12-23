@@ -41,4 +41,6 @@ python3 -m playwright install chromium
 python3 desk.py
 ```
 
+The desk pulls Capital AI model, preset, daily add range, and intervals from the 21snaps settings page.
+
 Dry run is on by default. The desk marks a username done and does not send a message. Turn dry run off only when you want openers sent.

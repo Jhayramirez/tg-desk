@@ -25,6 +25,7 @@ STATE = {
     "lead_source": CONFIG.get("lead_source") or "hardcoded",
     "accounts": [],
     "leads": [],
+    "settings": {},
     "log": [],
 }
 LOCK = threading.Lock()
@@ -116,13 +117,21 @@ def save_leads(leads: list[dict]) -> None:
 def settings() -> dict:
     code, body = snaps("/api/tg-desk/settings")
     if code == 200 and body.get("daily_min") is not None:
+        with LOCK:
+            STATE["settings"] = body
         return body
-    return {
+    fallback = {
         "daily_min": 8,
         "daily_max": 15,
         "interval_min": 180,
         "interval_max": 420,
+        "model_id": 428,
+        "preset_id": 3817,
     }
+    with LOCK:
+        if not STATE["settings"]:
+            STATE["settings"] = fallback
+        return STATE["settings"]
 
 
 def allow_account(username: str) -> str:
@@ -200,6 +209,7 @@ def _scan() -> list[dict]:
     with LOCK:
         STATE["accounts"] = found
     load_leads()
+    settings()
     return found
 
 
