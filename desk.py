@@ -248,7 +248,7 @@ def pause_account(username: str, seconds: int = 3600) -> None:
         "next_at": 0,
     })
     limits["next_at"] = time.time() + max(60, int(seconds))
-    snaps("/api/tg-desk/pause", {"account": username, "seconds": max(60, int(seconds))})
+    snaps("/api/tg-desk/pause", {"account": username, "seconds": max(60, int(seconds)), "reason": "PEER_FLOOD"})
 
 
 def scan() -> list[dict]:
