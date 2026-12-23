@@ -30,7 +30,7 @@ python3 -m playwright install chromium
 python3 desk.py
 ```
 
-The desk pulls Capital AI model, preset, daily add range, and intervals from the 21snaps settings page. After a restart, the desk also reloads each account's adds-today count, daily cap, and cooldown from 21snaps.
+The desk pulls Capital AI model, preset, and account groups from the 21snaps settings page. Default keeps the original daily add range and wait. Each account can use its own group. After a restart, the desk also reloads each account's adds-today count, daily cap, wait, and cooldown from 21snaps.
 
 Start pulls the next waiting username from 21snaps, looks that `@username` up inside the already open Telegram, and sends the opener text and any Capital photo without searching or switching the chat on screen. The username is then marked done. If Telegram has no exact match, the username is marked not found. A failed send does not start the cooldown, and the desk takes the next waiting username. If Telegram returns PEER_FLOOD, the desk keeps that claimed username, pauses the account for one hour, and retries the same username until it can send.
 

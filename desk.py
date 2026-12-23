@@ -199,24 +199,48 @@ def apply_checkpoints(rows: list) -> None:
         ACCOUNT_LIMITS[username] = {
             "day": today,
             "adds": int(row.get("adds_today") or 0),
-            "cap": int(cap) if cap else random.randint(int(conf["daily_min"]), int(conf["daily_max"])),
+            "cap": cap_from_row(row, conf, cap),
+            "daily_min": int(row.get("daily_min") if row.get("daily_min") is not None else conf["daily_min"]),
+            "daily_max": int(row.get("daily_max") if row.get("daily_max") is not None else conf["daily_max"]),
+            "interval_min": int(row.get("interval_min") or conf["interval_min"]),
+            "interval_max": int(row.get("interval_max") or conf["interval_max"]),
             "next_at": float(next_at) if next_at else 0,
         }
+
+
+def cap_from_row(row: dict, conf: dict, cap) -> int:
+    if cap is None:
+        daily_max = int(row.get("daily_max") if row.get("daily_max") is not None else conf["daily_max"])
+        daily_min = int(row.get("daily_min") if row.get("daily_min") is not None else conf["daily_min"])
+        if daily_max <= 0:
+            return 0
+        return random.randint(max(0, daily_min), daily_max)
+    return int(cap)
+
+
+def fresh_limits(username: str) -> dict:
+    conf = settings()
+    current = ACCOUNT_LIMITS.get(username) or {}
+    daily_max = int(current.get("daily_max") if current.get("daily_max") is not None else conf["daily_max"])
+    daily_min = int(current.get("daily_min") if current.get("daily_min") is not None else conf["daily_min"])
+    return {
+        "day": date.today().isoformat(),
+        "adds": 0,
+        "cap": 0 if daily_max <= 0 else random.randint(max(0, daily_min), daily_max),
+        "interval_min": int(current.get("interval_min") or conf["interval_min"]),
+        "interval_max": int(current.get("interval_max") or conf["interval_max"]),
+        "next_at": 0,
+    }
 
 
 def allow_account(username: str) -> str:
     today = date.today().isoformat()
     limits = ACCOUNT_LIMITS.get(username)
-    conf = settings()
     if not limits or limits.get("day") != today:
-        limits = {
-            "day": today,
-            "adds": 0,
-            "cap": random.randint(int(conf["daily_min"]), int(conf["daily_max"])),
-            "next_at": 0,
-        }
+        limits = fresh_limits(username)
         ACCOUNT_LIMITS[username] = limits
-    if limits["adds"] >= limits["cap"]:
+    cap = int(limits.get("cap") or 0)
+    if cap > 0 and limits["adds"] >= cap:
         return "Daily add cap reached."
     if time.time() < limits["next_at"]:
         return "Waiting for the next interval."
@@ -224,29 +248,21 @@ def allow_account(username: str) -> str:
 
 
 def mark_account(username: str, counted: bool, cooldown: bool = True) -> None:
-    conf = settings()
-    limits = ACCOUNT_LIMITS.setdefault(username, {
-        "day": date.today().isoformat(),
-        "adds": 0,
-        "cap": random.randint(int(conf["daily_min"]), int(conf["daily_max"])),
-        "next_at": 0,
-    })
+    limits = ACCOUNT_LIMITS.setdefault(username, fresh_limits(username))
     if counted:
         limits["adds"] += 1
     if cooldown:
-        limits["next_at"] = time.time() + random.randint(int(conf["interval_min"]), int(conf["interval_max"]))
+        wait_min = int(limits.get("interval_min") or settings()["interval_min"])
+        wait_max = int(limits.get("interval_max") or settings()["interval_max"])
+        if wait_max < wait_min:
+            wait_max = wait_min
+        limits["next_at"] = time.time() + random.randint(wait_min, wait_max)
     else:
         limits["next_at"] = 0
 
 
 def pause_account(username: str, seconds: int = 3600) -> None:
-    conf = settings()
-    limits = ACCOUNT_LIMITS.setdefault(username, {
-        "day": date.today().isoformat(),
-        "adds": 0,
-        "cap": random.randint(int(conf["daily_min"]), int(conf["daily_max"])),
-        "next_at": 0,
-    })
+    limits = ACCOUNT_LIMITS.setdefault(username, fresh_limits(username))
     limits["next_at"] = time.time() + max(60, int(seconds))
     snaps("/api/tg-desk/pause", {"account": username, "seconds": max(60, int(seconds)), "reason": "PEER_FLOOD"})
 
