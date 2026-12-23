@@ -133,7 +133,7 @@ async () => {
       }
     }
     if (managers && managers.appProfileManager && managers.appProfileManager.getProfile && userId) {
-      const full = await timeout(managers.appProfileManager.getProfile(userId), 5000);
+      const full = await timeout(managers.appProfileManager.getProfile(Number(userId) || userId), 5000);
       if (full && full.about) bio = String(full.about);
     }
     if (!bio && profile && profile.about) bio = String(profile.about);
@@ -163,7 +163,7 @@ async () => {
       const managers = window.rootScope && window.rootScope.managers;
       const userPhoto = profile && profile.photo;
       if (managers && managers.appAvatarsManager && managers.appAvatarsManager.loadAvatar && userId && userPhoto && userPhoto._ !== 'userProfilePhotoEmpty') {
-        const url = await timeout(managers.appAvatarsManager.loadAvatar(userId, userPhoto, 'photo_small'), 4000);
+        const url = await timeout(managers.appAvatarsManager.loadAvatar(Number(userId) || userId, userPhoto, 'photo_small'), 4000);
         photo = await photoFromSrc(typeof url === 'string' ? url : '');
       }
     } catch (e) {}
