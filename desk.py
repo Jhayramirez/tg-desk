@@ -335,6 +335,9 @@ def work_once() -> None:
             mark_account(row["username"], False)
             note(f"@{target} was not found.")
             return
+        except telegram.WorkerNotReady:
+            note(f"Telegram worker was not ready for @{target}. Keeping it processing and retrying.")
+            return
         except Exception as exc:
             finish_lead(leads, lead, lead_id, "failed", str(exc)[:180], "")
             mark_account(row["username"], False)

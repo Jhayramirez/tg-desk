@@ -384,6 +384,10 @@ class UserNotFound(RuntimeError):
     pass
 
 
+class WorkerNotReady(RuntimeError):
+    pass
+
+
 # Web K keeps its managers on the page. Resolve the username and send there,
 # without opening Search or switching the visible chat.
 K_SEND_JS = r"""
@@ -525,21 +529,71 @@ def _debug_http(endpoint: str) -> str:
     return raw.rstrip("/")
 
 
+def _is_api_worker_url(url: str) -> bool:
+    url = str(url or "")
+    if "web.telegram.org" not in url:
+        return False
+    skip = (
+        "service.worker",
+        "sharedState",
+        "index.worker",
+        "gpuCanvas",
+        "fasttext",
+        "decoderWorker",
+        "waveWorker",
+        "videoProcessing",
+    )
+    if any(part in url for part in skip):
+        return False
+    return "/worker-" in url or url.rstrip("/").endswith("/worker.js")
+
+
+def _json_rows(endpoint: str) -> list:
+    try:
+        base = _debug_http(endpoint)
+        with urllib.request.urlopen(base + "/json/list", timeout=5) as resp:
+            rows = json.loads(resp.read().decode() or "[]")
+        return rows if isinstance(rows, list) else []
+    except Exception:
+        return []
+
+
 def _worker_debugger_url(endpoint: str) -> str:
-    base = _debug_http(endpoint)
-    with urllib.request.urlopen(base + "/json/list", timeout=5) as resp:
-        rows = json.loads(resp.read().decode() or "[]")
-    for row in rows if isinstance(rows, list) else []:
+    for row in _json_rows(endpoint):
         url = str(row.get("url") or "")
-        if row.get("type") != "worker" or "web.telegram.org" not in url:
+        if row.get("type") != "worker" or not _is_api_worker_url(url):
             continue
-        if "service.worker" in url or "sharedState" in url:
-            continue
-        if "/worker-" in url or url.rstrip("/").endswith("/worker.js"):
-            debugger = str(row.get("webSocketDebuggerUrl") or "")
-            if debugger:
-                return debugger
+        debugger = str(row.get("webSocketDebuggerUrl") or "")
+        if debugger:
+            return debugger
     return ""
+
+
+def _worker_debugger_from_browser(browser, endpoint: str) -> str:
+    found = _worker_debugger_url(endpoint)
+    if found:
+        return found
+    try:
+        session = browser.new_browser_cdp_session()
+        targets = session.send("Target.getTargets").get("targetInfos") or []
+    except Exception:
+        return ""
+    target_id = ""
+    for target in targets:
+        if target.get("type") == "worker" and _is_api_worker_url(target.get("url") or ""):
+            target_id = str(target.get("targetId") or "")
+            if target_id:
+                break
+    if not target_id:
+        return ""
+    for row in _json_rows(endpoint):
+        if str(row.get("id") or "") == target_id and row.get("webSocketDebuggerUrl"):
+            return str(row.get("webSocketDebuggerUrl"))
+    parsed = urlparse(_debug_http(endpoint))
+    if not parsed.hostname or not parsed.port:
+        return ""
+    scheme = "wss" if parsed.scheme == "https" else "ws"
+    return f"{scheme}://{parsed.hostname}:{parsed.port}/devtools/page/{target_id}"
 
 
 def _worker_evaluate(debugger_url: str, payload: dict) -> dict:
@@ -599,14 +653,24 @@ def _deliver(endpoint: str, username: str, messages: list[str], send: bool) -> d
             result = page.evaluate(K_SEND_JS, payload) or {}
         else:
             debugger = ""
-            for _ in range(16):
-                debugger = _worker_debugger_url(endpoint)
+            for _ in range(80):
+                debugger = _worker_debugger_from_browser(browser, endpoint)
                 if debugger:
                     break
                 page.wait_for_timeout(250)
             if not debugger:
-                raise RuntimeError("Telegram Web A worker is not ready.")
-            result = _worker_evaluate(debugger, payload)
+                raise WorkerNotReady("Telegram Web A worker is not ready.")
+            try:
+                result = _worker_evaluate(debugger, payload)
+            except Exception as exc:
+                text = str(exc).lower()
+                retryable = any(word in text for word in ("connect", "websocket", "timed out", "closed", "not ready"))
+                if not retryable:
+                    raise
+                debugger = _worker_debugger_from_browser(browser, endpoint)
+                if not debugger:
+                    raise WorkerNotReady("Telegram Web A worker is not ready.")
+                result = _worker_evaluate(debugger, payload)
 
     if result.get("notFound"):
         raise UserNotFound(result.get("error") or ("Telegram found no exact @" + clean))
