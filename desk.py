@@ -202,6 +202,7 @@ def _scan() -> list[dict]:
             "detail": row.get("detail"),
             "adds_today": limits.get("adds") or 0,
             "adds_cap": limits.get("cap"),
+            "next_add_at": int(limits["next_at"]) if limits.get("next_at") else None,
         })
     if report:
         snaps("/api/tg-desk/accounts", {"accounts": report})
