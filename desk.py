@@ -32,6 +32,8 @@ STATE = {
 LOCK = threading.Lock()
 SCAN_LOCK = threading.Lock()
 ACCOUNT_LIMITS: dict[str, dict] = {}
+LAST_PUSH_STATE = ""
+LAST_SETTINGS_STATE = ""
 
 
 def note(text: str) -> None:
@@ -48,6 +50,11 @@ def snaps(path: str, payload: dict | None = None):
         headers={
             "Accept": "application/json",
             "Content-Type": "application/json",
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/140.0.0.0 Safari/537.36"
+            ),
             "X-Tg-Desk-Secret": CONFIG["secret"],
         },
         method="GET" if payload is None else "POST",
@@ -139,11 +146,17 @@ def save_leads(leads: list[dict]) -> None:
 
 
 def settings() -> dict:
+    global LAST_SETTINGS_STATE
     code, body = snaps("/api/tg-desk/settings")
     if code == 200 and body.get("daily_min") is not None:
         with LOCK:
             STATE["settings"] = body
         return body
+    reason = str(body.get("reason") or body.get("message") or body.get("title") or "")[:120]
+    state = f"{code}:{reason}"
+    if state != LAST_SETTINGS_STATE:
+        LAST_SETTINGS_STATE = state
+        note(f"21snaps settings pull failed (HTTP {code})" + (f": {reason}" if reason else "") + ". Using saved settings.")
     fallback = {
         "daily_min": 8,
         "daily_max": 15,
@@ -215,6 +228,7 @@ def _scan() -> list[dict]:
 
 
 def report_accounts(found: list[dict]) -> None:
+    global LAST_PUSH_STATE
     report = []
     for row in found:
         username = clean_username(row.get("username") or "")
@@ -223,9 +237,9 @@ def report_accounts(found: list[dict]) -> None:
         key = username or (("phone" + phone) if phone else (("id" + user_id) if user_id else ""))
         if not key:
             continue
-        limits = ACCOUNT_LIMITS.get(username or key) or {}
+        limits = ACCOUNT_LIMITS.get(username or user_id or key) or {}
         report.append({
-            "username": key,
+            "username": username,
             "name": row.get("name") or "",
             "phone": phone,
             "user_id": user_id,
@@ -241,7 +255,17 @@ def report_accounts(found: list[dict]) -> None:
             "next_add_at": int(limits["next_at"]) if limits.get("next_at") else None,
         })
     if report:
-        snaps("/api/tg-desk/accounts", {"accounts": report})
+        code, body = snaps("/api/tg-desk/accounts", {"accounts": report})
+        reason = ""
+        if code != 200:
+            reason = str(body.get("reason") or body.get("message") or body.get("title") or "")[:120]
+        state = f"{code}:{len(report)}:{reason}"
+        if state != LAST_PUSH_STATE:
+            LAST_PUSH_STATE = state
+            if code == 200:
+                note(f"Pushed {len(report)} account(s) to 21snaps (HTTP {code}).")
+            else:
+                note(f"Push to 21snaps failed (HTTP {code})" + (f": {reason}" if reason else "") + ".")
 
 
 def next_hardcoded_lead(leads: list[dict]) -> dict | None:

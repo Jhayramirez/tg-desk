@@ -27,8 +27,10 @@ async () => {
     if (!user || typeof user !== 'object') return '';
     if (user.username) return String(user.username).replace(/^@/, '');
     const names = Array.isArray(user.usernames) ? user.usernames : [];
-    const active = names.find((row) => row && row.username && (!row.pFlags || row.pFlags.active !== false));
-    return active && active.username ? String(active.username).replace(/^@/, '') : '';
+    const chosen = names.find((row) => row && row.username && (row.isActive === true || row.active === true))
+      || names.find((row) => row && row.username && row.isActive !== false && row.active !== false)
+      || names.find((row) => row && row.username);
+    return chosen ? String(chosen.username).replace(/^@/, '') : '';
   };
   const blobToData = (blob) => new Promise((resolve) => {
     try {
@@ -57,31 +59,111 @@ async () => {
     const account = parse(localStorage.getItem('account' + current) || '');
     if (!userId && account && (account.userId || account.id)) userId = String(account.userId || account.id);
   } catch (e) {}
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i) || '';
+      if (!/account|auth|me|self|session/i.test(key)) continue;
+      const value = parse(localStorage.getItem(key) || '');
+      const cand = value && typeof value === 'object' ? (value.userId || value.id || value.user_id || value.meId || value.selfId) : null;
+      if (cand && /^\d+$/.test(String(cand))) { userId = String(cand); break; }
+    }
+  } catch (e) {}
 
-  let profile = null;
   let bio = '';
-  const consider = (value, depth) => {
-    if (!value || typeof value !== 'object' || depth > 5 || profile) return;
-    if (Array.isArray(value)) {
-      value.slice(0, 80).forEach((item) => consider(item, depth + 1));
-      return;
+  const candidates = new Map();
+  let selfFlagId = '';
+  const seen = new Set();
+  let budget = 120000;
+  const keyScore = (k) => {
+    if (/message|dialog|history|sticker|emoji|draft|media|file|photo_/i.test(k)) return 2;
+    if (/user|account|auth|self|profile|fullinfo/i.test(k)) return 0;
+    return 1;
+  };
+  const isUserLike = (v, keyHint) => {
+    if (!v || typeof v !== 'object') return false;
+    const id = String(v.id || v.userId || v.user_id || (/^\d+$/.test(String(keyHint || '')) ? keyHint : ''));
+    if (!/^\d+$/.test(id)) return false;
+    return !!(v.first_name || v.firstName || v.last_name || v.lastName || v.name || v.phone || v.phoneNumber || v.username || (v.usernames && v.usernames.length) || v.about || v.bio);
+  };
+  const mergeInto = (target, src) => {
+    for (const k of Object.keys(src)) {
+      const val = src[k];
+      if (val === undefined || val === null || val === '' || (Array.isArray(val) && !val.length)) continue;
+      if (k === 'usernames' && Array.isArray(val)) {
+        if (val.some((row) => row && row.username)) target.usernames = val;
+        continue;
+      }
+      if (typeof val === 'object') { if (target[k] === undefined) target[k] = val; continue; }
+      if (target[k] === undefined || target[k] === '') target[k] = val;
     }
-    const id = String(value.id || value.userId || value.user_id || '');
-    const named = value.first_name || value.firstName || value.last_name || value.lastName || value.phone || value.username || (value.usernames && value.usernames.length);
-    const self = !!(value.pFlags && value.pFlags.self) || value.isSelf === true || value.self === true || (userId && id === userId && named);
-    if (self && named) {
-      profile = value;
-      if (!userId && id) userId = id;
-      return;
+    return target;
+  };
+  const consider = (value, depth, keyHint) => {
+    if (!value || typeof value !== 'object' || depth > 7 || budget <= 0) return;
+    if (seen.has(value)) return;
+    seen.add(value);
+    budget--;
+    try {
+      if (Array.isArray(value)) {
+        const arr = value.length > 2000 ? value.slice(0, 2000) : value;
+        for (const item of arr) {
+          if (item && typeof item === 'object') consider(item, depth + 1, keyHint);
+        }
+        return;
+      }
+      if (isUserLike(value, keyHint)) {
+        const id = String(value.id || value.userId || value.user_id || keyHint);
+        const merged = mergeInto(candidates.get(id) || {}, value);
+        candidates.set(id, merged);
+        const selfFlag = !!(((value.pFlags && value.pFlags.self) || value.isSelf === true || value.self === true || value.isOwn === true));
+        if (selfFlag && !selfFlagId) selfFlagId = id;
+      }
+      const keys = Object.keys(value).sort((a, b) => keyScore(a) - keyScore(b));
+      for (const k of keys) {
+        if (keyScore(k) === 2) continue;
+        consider(value[k], depth + 1, k);
+        if (budget <= 0) return;
+      }
+    } catch (e) {}
+  };
+  const chosenId = () => {
+    if (selfFlagId && candidates.has(selfFlagId)) return selfFlagId;
+    if (userId && candidates.has(userId)) return userId;
+    return '';
+  };
+  const selfReady = () => {
+    const id = chosenId();
+    if (!id) return false;
+    const u = candidates.get(id);
+    return !!(u && (u.phone || u.phoneNumber) && (usernameOf(u) || u.first_name || u.firstName));
+  };
+  const pickSelf = () => {
+    const id = chosenId();
+    if (id) return candidates.get(id);
+    let best = null;
+    let bestScore = -1;
+    for (const u of candidates.values()) {
+      if (!(u.phone || u.phoneNumber)) continue;
+      let s = 0;
+      if (usernameOf(u)) s += 4;
+      if (u.first_name || u.firstName || u.name) s += 2;
+      if (u.photo || u.avatarUri || u.avatar) s += 1;
+      if (u.about || u.bio) s += 1;
+      if (s > bestScore) { bestScore = s; best = u; }
     }
-    if (value.user) consider(value.user, depth + 1);
-    if (value.users) consider(value.users, depth + 1);
+    return best;
   };
 
   try {
-    for (let i = 0; i < localStorage.length; i++) {
-      consider(parse(localStorage.getItem(localStorage.key(i)) || ''), 0);
-      if (profile) break;
+    const keys = [];
+    for (let i = 0; i < localStorage.length; i++) keys.push(localStorage.key(i) || '');
+    keys.sort((a, b) => {
+      const score = (k) => (/^(account\d*|user_auth|tt-global-state|current_account)$/i.test(k) ? 0 : 1);
+      return score(a) - score(b);
+    });
+    for (const key of keys) {
+      consider(parse(localStorage.getItem(key) || ''), 0, key);
+      if (selfReady()) break;
     }
   } catch (e) {}
 
@@ -111,24 +193,26 @@ async () => {
       const db = await openDb(name);
       if (!db) continue;
       const stores = Array.from(db.objectStoreNames);
-      const preferred = stores.filter((store) => /user|account|session|auth|peer/i.test(store));
+      const preferred = stores.filter((store) => /user|account|session|auth|peer|state/i.test(store));
       const rest = stores.filter((store) => !preferred.includes(store) && !/message|dialog|history|file|blob|media/i.test(store));
       for (const store of preferred.concat(rest)) {
         const rows = await readStore(db, store);
-        consider(rows, 0);
-        if (profile) break;
+        consider(rows, 0, store);
+        if (selfReady()) break;
       }
       db.close();
-      if (profile) break;
+      if (selfReady()) break;
     }
   } catch (e) {}
+
+  let profile = pickSelf();
 
   try {
     const managers = window.rootScope && window.rootScope.managers;
     if (managers && managers.appUsersManager && managers.appUsersManager.getSelf) {
       const self = await timeout(managers.appUsersManager.getSelf(), 4000);
       if (self && typeof self === 'object') {
-        profile = Object.assign({}, profile || {}, self);
+        profile = mergeInto(Object.assign({}, profile || {}), self);
         if (self.id) userId = String(self.id);
       }
     }
@@ -136,14 +220,14 @@ async () => {
       const full = await timeout(managers.appProfileManager.getProfile(Number(userId) || userId), 5000);
       if (full && full.about) bio = String(full.about);
     }
-    if (!bio && profile && profile.about) bio = String(profile.about);
+    if (!bio && profile && (profile.about || profile.bio)) bio = String(profile.about || profile.bio);
   } catch (e) {}
 
   let username = usernameOf(profile);
   let first = (profile && (profile.first_name || profile.firstName)) || '';
   let last = (profile && (profile.last_name || profile.lastName)) || '';
-  let phone = (profile && profile.phone) || '';
-  if (profile && profile.id) userId = String(profile.id);
+  let phone = (profile && (profile.phone || profile.phoneNumber)) || '';
+  if (profile && (profile.id || profile.userId || profile.user_id)) userId = String(profile.id || profile.userId || profile.user_id);
 
   let photo = '';
   const avatar = document.querySelector('.btn-menu-toggle img, .sidebar-header img.avatar-photo, .avatar-photo, #column-left .sidebar-header img, .chatlist-top img');
@@ -158,6 +242,10 @@ async () => {
       photo = await photoFromSrc(avatar.src);
     }
   }
+  if (!photo && profile) {
+    const uri = profile.avatarUri || profile.avatarUrl || (typeof profile.avatar === 'string' ? profile.avatar : '');
+    if (uri) photo = await photoFromSrc(uri);
+  }
   if (!photo) {
     try {
       const managers = window.rootScope && window.rootScope.managers;
@@ -169,7 +257,7 @@ async () => {
     } catch (e) {}
   }
 
-  const name = (first + ' ' + last).trim();
+  const name = ((first + ' ' + last).trim() || (profile && profile.name) || '').trim();
   let status = 'ok';
   let detail = '';
   if (banned) { status = 'banned'; detail = 'Telegram says this account is banned.'; }
