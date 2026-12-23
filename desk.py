@@ -239,6 +239,18 @@ def mark_account(username: str, counted: bool, cooldown: bool = True) -> None:
         limits["next_at"] = 0
 
 
+def pause_account(username: str, seconds: int = 3600) -> None:
+    conf = settings()
+    limits = ACCOUNT_LIMITS.setdefault(username, {
+        "day": date.today().isoformat(),
+        "adds": 0,
+        "cap": random.randint(int(conf["daily_min"]), int(conf["daily_max"])),
+        "next_at": 0,
+    })
+    limits["next_at"] = time.time() + max(60, int(seconds))
+    snaps("/api/tg-desk/pause", {"account": username, "seconds": max(60, int(seconds))})
+
+
 def scan() -> list[dict]:
     with SCAN_LOCK:
         return _scan()
@@ -328,6 +340,8 @@ def work_once() -> None:
     for row in accounts:
         if row.get("status") != "ok" or not row.get("username"):
             continue
+        if allow_account(row["username"]):
+            continue
 
         misses = 0
         while misses < 12:
@@ -372,7 +386,15 @@ def work_once() -> None:
             except telegram.WorkerNotReady:
                 note(f"Telegram worker was not ready for @{target}. Keeping it processing and retrying.")
                 return
+            except telegram.PeerFlood:
+                pause_account(row["username"], 3600)
+                note(f"PEER_FLOOD on @{row['username']}. Holding @{target} and pausing for 1 hour.")
+                return
             except Exception as exc:
+                if "PEER_FLOOD" in str(exc).upper():
+                    pause_account(row["username"], 3600)
+                    note(f"PEER_FLOOD on @{row['username']}. Holding @{target} and pausing for 1 hour.")
+                    return
                 finish_lead(leads, lead, lead_id, "failed", str(exc)[:180], "")
                 mark_account(row["username"], False, cooldown=False)
                 note(f"Send failed for @{target}: {exc}")

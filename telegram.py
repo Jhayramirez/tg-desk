@@ -389,6 +389,10 @@ class WorkerNotReady(RuntimeError):
     pass
 
 
+class PeerFlood(RuntimeError):
+    pass
+
+
 # Web K keeps its managers on the page. Resolve the username and send there,
 # without opening Search or switching the visible chat.
 K_SEND_JS = r"""
@@ -1005,8 +1009,11 @@ def _deliver(endpoint: str, username: str, messages: list[str], send: bool, part
 
     if result.get("notFound"):
         raise UserNotFound(result.get("error") or ("Telegram found no exact @" + clean))
+    error = str(result.get("error") or "")
+    if "PEER_FLOOD" in error.upper():
+        raise PeerFlood(error or "PEER_FLOOD")
     if not result.get("ok"):
-        raise RuntimeError(result.get("error") or "Telegram send failed.")
+        raise RuntimeError(error or "Telegram send failed.")
     return result
 
 
