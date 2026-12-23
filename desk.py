@@ -94,6 +94,21 @@ def clean_username(value: str) -> str:
     return str(value or "").strip().lstrip("@").lower()
 
 
+def account_key(row: dict | str) -> str:
+    if isinstance(row, str):
+        return clean_username(row)
+    username = clean_username(row.get("username") or "")
+    if username:
+        return username
+    phone = "".join(ch for ch in str(row.get("phone") or "") if ch.isdigit())
+    if phone:
+        return "phone" + phone
+    user_id = str(row.get("user_id") or "").strip()
+    if user_id:
+        return "id" + user_id
+    return ""
+
+
 def clean_vps(value: str) -> str:
     text = " ".join(str(value or "").split())[:80]
     return text or "UNKNOWN"
@@ -304,10 +319,10 @@ def report_accounts(found: list[dict], browser_manager_ok: bool = True, open_bro
         username = clean_username(row.get("username") or "")
         phone = "".join(ch for ch in str(row.get("phone") or "") if ch.isdigit())
         user_id = str(row.get("user_id") or "")
-        key = username or (("phone" + phone) if phone else (("id" + user_id) if user_id else ""))
+        key = account_key(row)
         if not key:
             continue
-        limits = ACCOUNT_LIMITS.get(username or user_id or key) or {}
+        limits = ACCOUNT_LIMITS.get(key) or {}
         item = {
             "username": username,
             "name": row.get("name") or "",
@@ -359,15 +374,16 @@ def work_once() -> None:
     accounts = scan()
     leads = load_leads()
     for row in accounts:
-        if row.get("status") != "ok" or not row.get("username"):
+        account = account_key(row)
+        if row.get("status") != "ok" or not account:
             continue
-        if allow_account(row["username"]):
+        if allow_account(account):
             continue
 
         misses = 0
         while misses < 12:
             if STATE["lead_source"] == "snaps":
-                code, body = snaps("/api/tg-desk/claim", {"account": row["username"]})
+                code, body = snaps("/api/tg-desk/claim", {"account": account})
                 lead = (body or {}).get("lead")
                 if code != 200 or not lead:
                     break
@@ -379,18 +395,19 @@ def work_once() -> None:
                     note("No hardcoded usernames waiting.")
                     return
                 lead["status"] = "processing"
-                lead["claimed_by"] = row["username"]
+                lead["claimed_by"] = account
                 save_leads(leads)
                 target = lead["username"]
                 lead_id = None
 
-            note(f"@{row['username']} working @{target}")
+            label = ("@" + row["username"]) if row.get("username") else (row.get("name") or account)
+            note(f"{label} working @{target}")
 
-            opener_code, opener = snaps("/api/tg-desk/opener", {"account": row["username"], "username": target})
+            opener_code, opener = snaps("/api/tg-desk/opener", {"account": account, "username": target})
             if opener_code != 200 or not opener.get("ok"):
                 reason = (opener or {}).get("error") or "Opener failed."
                 finish_lead(leads, lead, lead_id, "failed", reason, "")
-                mark_account(row["username"], False, cooldown=False)
+                mark_account(account, False, cooldown=False)
                 note(reason)
                 misses += 1
                 continue
@@ -400,7 +417,7 @@ def work_once() -> None:
                 telegram.send_opener(row["endpoint"], target, opener.get("messages") or [], parts)
             except telegram.UserNotFound:
                 finish_lead(leads, lead, lead_id, "not_found", "Telegram found no exact @" + target + ".", "")
-                mark_account(row["username"], False, cooldown=False)
+                mark_account(account, False, cooldown=False)
                 note(f"@{target} was not found.")
                 misses += 1
                 continue
@@ -408,23 +425,23 @@ def work_once() -> None:
                 note(f"Telegram worker was not ready for @{target}. Keeping it processing and retrying.")
                 return
             except telegram.PeerFlood:
-                pause_account(row["username"], 3600)
-                note(f"PEER_FLOOD on @{row['username']}. Holding @{target} and pausing for 1 hour.")
+                pause_account(account, 3600)
+                note(f"PEER_FLOOD on {label}. Holding @{target} and pausing for 1 hour.")
                 return
             except Exception as exc:
                 if "PEER_FLOOD" in str(exc).upper():
-                    pause_account(row["username"], 3600)
-                    note(f"PEER_FLOOD on @{row['username']}. Holding @{target} and pausing for 1 hour.")
+                    pause_account(account, 3600)
+                    note(f"PEER_FLOOD on {label}. Holding @{target} and pausing for 1 hour.")
                     return
                 finish_lead(leads, lead, lead_id, "failed", str(exc)[:180], "")
-                mark_account(row["username"], False, cooldown=False)
+                mark_account(account, False, cooldown=False)
                 note(f"Send failed for @{target}: {exc}")
                 misses += 1
                 continue
 
             text = telegram.parts_text(parts)
             finish_lead(leads, lead, lead_id, "done", "Opener sent.", text)
-            mark_account(row["username"], True)
+            mark_account(account, True)
             note(f"Sent opener to @{target}")
             return
 
@@ -436,7 +453,7 @@ def decorate_accounts(accounts: list) -> list[dict]:
         if not isinstance(row, dict):
             continue
         item = dict(row)
-        username = clean_username(row.get("username") or "")
+        username = account_key(row)
         limits = ACCOUNT_LIMITS.get(username) or {}
         next_at = float(limits.get("next_at") or 0)
         wait = max(0, int(next_at - now)) if next_at else 0

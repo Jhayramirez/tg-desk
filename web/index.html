@@ -114,7 +114,7 @@ async function refresh() {
         <td>${esc(vps || 'UNKNOWN')}</td>
         <td>${esc(row.browser || '')}</td>
         <td>${esc(row.profile || '')}</td>
-        <td>${row.username ? '@' + esc(row.username) : '—'}</td>
+        <td>${row.username ? '@' + esc(row.username) : 'No username set'}</td>
         <td>${esc(row.name || '—')}</td>
         <td>${row.phone ? '+' + esc(String(row.phone).replace(/^\+/, '')) : '—'}</td>
         <td>${esc(addsLabel(row))}</td>
