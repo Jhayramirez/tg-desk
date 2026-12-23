@@ -408,11 +408,13 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length) if length else b"{}"
         body = json.loads(raw or b"{}")
         if self.path == "/api/start":
-            STATE["running"] = True
-            note("Worker started.")
+            if not STATE["running"]:
+                STATE["running"] = True
+                note("Worker started.")
         elif self.path == "/api/stop":
-            STATE["running"] = False
-            note("Worker stopped.")
+            if STATE["running"]:
+                STATE["running"] = False
+                note("Worker stopped.")
         elif self.path == "/api/dry-run":
             STATE["dry_run"] = bool(body.get("dry_run"))
             note("Dry run is " + ("on." if STATE["dry_run"] else "off. Openers will be sent."))

@@ -9,8 +9,13 @@
         main { max-width: 920px; margin: 0 auto; padding: 28px 18px 50px; }
         h1 { margin: 0 0 6px; }
         p { color: #9aa3b2; }
-        button { background: #5865f2; color: white; border: 0; border-radius: 8px; padding: 8px 12px; margin-right: 8px; font-weight: 600; }
+        button { background: #5865f2; color: white; border: 0; border-radius: 8px; padding: 8px 12px; margin-right: 8px; font-weight: 600; cursor: pointer; }
         button.ghost { background: #2a3140; }
+        button:disabled { opacity: .4; cursor: not-allowed; }
+        .run-state { display: inline-flex; align-items: center; gap: 8px; margin: 8px 0 4px; padding: 8px 12px; border-radius: 999px; font-weight: 700; }
+        .run-state.on { background: rgba(61,214,140,.14); color: #3dd68c; }
+        .run-state.off { background: rgba(255,107,107,.12); color: #ff8b8b; }
+        .run-state i { width: 9px; height: 9px; border-radius: 50%; background: currentColor; }
         table { width: 100%; border-collapse: collapse; margin-top: 14px; }
         th, td { text-align: left; padding: 8px 6px; border-top: 1px solid #2a3140; }
         .ok { color: #3dd68c; } .bad { color: #ff6b6b; } .wait { color: #f0c14b; }
@@ -34,9 +39,10 @@
         <button onclick="saveVps()">Save VPS</button>
         <p id="vps-status"></p>
     </div>
+    <p class="run-state off" id="run-state"><i></i> <span>Stopped</span></p>
     <p>
-        <button onclick="post('/api/start')">Start</button>
-        <button class="ghost" onclick="post('/api/stop')">Stop</button>
+        <button id="start" onclick="post('/api/start')">Start</button>
+        <button class="ghost" id="stop" onclick="post('/api/stop')" disabled>Stop</button>
         <button class="ghost" onclick="post('/api/scan')">Scan now</button>
         <label><input id="dry" type="checkbox" onchange="post('/api/dry-run', {dry_run: this.checked})"> Dry run</label>
     </p>
@@ -64,7 +70,13 @@ async function refresh() {
     }
     document.getElementById('vps-status').textContent = 'This desk reports as ' + (vps || 'UNKNOWN') + '.';
     document.getElementById('dry').checked = !!state.dry_run;
-    document.getElementById('mode').textContent = (state.running ? 'Worker is running.' : 'Worker is stopped.') + (state.dry_run ? ' Dry run is on, so nothing is sent.' : ' Dry run is off.') + ' Pulling usernames from 21snaps.';
+    const running = !!state.running;
+    document.getElementById('start').disabled = running;
+    document.getElementById('stop').disabled = !running;
+    const runState = document.getElementById('run-state');
+    runState.className = 'run-state ' + (running ? 'on' : 'off');
+    runState.querySelector('span').textContent = running ? 'Running' : 'Stopped';
+    document.getElementById('mode').textContent = (running ? 'Worker is running.' : 'Worker is stopped.') + (state.dry_run ? ' Dry run is on, so nothing is sent.' : ' Dry run is off.') + ' Pulling usernames from 21snaps.';
     document.getElementById('rows').innerHTML = (state.accounts || []).map(row => `<tr>
         <td>${vps || 'UNKNOWN'}</td>
         <td>${row.browser || ''}</td>
