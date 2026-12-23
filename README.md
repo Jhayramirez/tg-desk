@@ -21,15 +21,9 @@ Later, set `"lead_source"` to `"snaps"` and the desk will claim usernames from t
 
 1. Install Python from python.org and tick **Add python.exe to PATH**.
 2. Open AdsPower and leave the Telegram profiles open.
-3. Double-click `start.bat`.
+3. Double-click `run.bat`.
 
-Or in Command Prompt:
-
-```bat
-py -m pip install -r requirements.txt
-py -m playwright install chromium
-py desk.py
-```
+`run.bat` installs what the desk needs, starts it, and opens http://127.0.0.1:8765.
 
 Then open http://127.0.0.1:8765 on that PC. The account cards show up on the 21snaps dashboard.
 
