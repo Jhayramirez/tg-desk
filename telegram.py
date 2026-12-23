@@ -436,6 +436,36 @@ async ({ username, messages, send }) => {
 """
 
 
+PING_JS = r"""
+async () => {
+  if (typeof self.onmessage !== 'function') return false;
+  return await new Promise((resolve) => {
+    const messageId = 'desk-ping-' + Date.now().toString(16);
+    const orig = self.postMessage;
+    const timer = setTimeout(() => {
+      self.postMessage = orig;
+      resolve(false);
+    }, 1500);
+    self.postMessage = function(data) {
+      try {
+        const payloads = data && data.payloads || [];
+        for (const payload of payloads) {
+          if (payload && payload.messageId === messageId && payload.type === 'methodResponse') {
+            clearTimeout(timer);
+            self.postMessage = orig;
+            resolve(true);
+            break;
+          }
+        }
+      } catch (e) {}
+      return orig.apply(this, arguments);
+    };
+    self.onmessage({ data: { payloads: [{ type: 'ping', messageId }] } });
+  });
+}
+"""
+
+
 # Web A keeps the logged-in API inside a GramJS worker. Call that worker
 # directly so the open chat on screen does not change.
 A_WORKER_JS = r"""
@@ -596,6 +626,105 @@ def _worker_debugger_from_browser(browser, endpoint: str) -> str:
     return f"{scheme}://{parsed.hostname}:{parsed.port}/devtools/page/{target_id}"
 
 
+def _browser_ws_url(endpoint: str) -> str:
+    raw = str(endpoint or "").strip()
+    if raw.startswith("ws://") or raw.startswith("wss://"):
+        return raw
+    base = raw.rstrip("/")
+    with urllib.request.urlopen(base + "/json/version", timeout=5) as resp:
+        body = json.loads(resp.read().decode() or "{}")
+    return str(body.get("webSocketDebuggerUrl") or "")
+
+
+class _Cdp:
+    def __init__(self, url: str):
+        self.ws = create_connection(url, timeout=15)
+        self.next_id = 0
+
+    def call(self, method: str, params: dict | None = None, session_id: str | None = None, timeout: float = 15) -> dict:
+        self.next_id += 1
+        current = self.next_id
+        message = {"id": current, "method": method, "params": params or {}}
+        if session_id:
+            message["sessionId"] = session_id
+        self.ws.send(json.dumps(message))
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            raw = json.loads(self.ws.recv())
+            if raw.get("id") != current:
+                continue
+            if raw.get("error"):
+                raise RuntimeError(str(raw.get("error"))[:180])
+            return raw.get("result") or {}
+        raise RuntimeError("Browser debug call timed out.")
+
+    def close(self) -> None:
+        self.ws.close()
+
+
+def _cdp_value(result: dict):
+    if result.get("exceptionDetails"):
+        details = result.get("exceptionDetails") or {}
+        text = ((details.get("exception") or {}).get("description") or details.get("text") or "Telegram worker failed.")
+        raise RuntimeError(str(text)[:180])
+    return (result.get("result") or {}).get("value")
+
+
+def _attach_api_worker(cdp: _Cdp) -> tuple[str, int]:
+    targets = cdp.call("Target.getTargets").get("targetInfos") or []
+    workers = [target for target in targets if target.get("type") == "worker"]
+    for target in workers:
+        url = str(target.get("url") or "")
+        if url and "web.telegram.org" not in url and not url.startswith("blob:"):
+            continue
+        try:
+            attached = cdp.call("Target.attachToTarget", {
+                "targetId": target.get("targetId"),
+                "flatten": True,
+            })
+            session_id = str(attached.get("sessionId") or "")
+            if not session_id:
+                continue
+            probed = cdp.call("Runtime.evaluate", {
+                "expression": "(" + PING_JS + ")()",
+                "awaitPromise": True,
+                "returnByValue": True,
+            }, session_id=session_id, timeout=5)
+            if _cdp_value(probed) is True:
+                return session_id, len(workers)
+        except Exception:
+            continue
+    return "", len(workers)
+
+
+def _deliver_web_a(endpoint: str, payload: dict) -> dict:
+    ws_url = _browser_ws_url(endpoint)
+    if not ws_url:
+        raise WorkerNotReady("Telegram Web A worker is not ready.")
+    cdp = _Cdp(ws_url)
+    try:
+        session_id = ""
+        worker_count = 0
+        for _ in range(40):
+            session_id, worker_count = _attach_api_worker(cdp)
+            if session_id:
+                break
+            time.sleep(0.25)
+        if not session_id:
+            raise WorkerNotReady(
+                "Telegram Web A worker is not ready. Saw " + str(worker_count) + " worker(s)."
+            )
+        result = cdp.call("Runtime.evaluate", {
+            "expression": "(" + A_WORKER_JS + ")(" + json.dumps(payload) + ")",
+            "awaitPromise": True,
+            "returnByValue": True,
+        }, session_id=session_id, timeout=45)
+        value = _cdp_value(result)
+        return value if isinstance(value, dict) else {}
+    finally:
+        cdp.close()
+
+
 def _worker_evaluate(debugger_url: str, payload: dict) -> dict:
     ws = create_connection(debugger_url, timeout=30)
     try:
@@ -652,22 +781,17 @@ def _deliver(endpoint: str, username: str, messages: list[str], send: bool) -> d
         if _is_web_k(page):
             result = page.evaluate(K_SEND_JS, payload) or {}
         else:
-            debugger = ""
-            for _ in range(80):
-                debugger = _worker_debugger_from_browser(browser, endpoint)
-                if debugger:
-                    break
-                page.wait_for_timeout(250)
-            if not debugger:
-                raise WorkerNotReady("Telegram Web A worker is not ready.")
             try:
-                result = _worker_evaluate(debugger, payload)
-            except Exception as exc:
-                text = str(exc).lower()
-                retryable = any(word in text for word in ("connect", "websocket", "timed out", "closed", "not ready"))
-                if not retryable:
-                    raise
-                debugger = _worker_debugger_from_browser(browser, endpoint)
+                result = _deliver_web_a(endpoint, payload)
+            except WorkerNotReady:
+                raise
+            except Exception:
+                debugger = ""
+                for _ in range(40):
+                    debugger = _worker_debugger_from_browser(browser, endpoint)
+                    if debugger:
+                        break
+                    page.wait_for_timeout(250)
                 if not debugger:
                     raise WorkerNotReady("Telegram Web A worker is not ready.")
                 result = _worker_evaluate(debugger, payload)
