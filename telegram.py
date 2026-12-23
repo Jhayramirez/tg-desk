@@ -111,6 +111,31 @@ async () => {
         }
         return;
       }
+      if (value.currentUserId && /^\d+$/.test(String(value.currentUserId))) {
+        userId = String(value.currentUserId);
+      }
+      if (value.users && typeof value.users === 'object' && value.users.byId && typeof value.users.byId === 'object') {
+        const byId = value.users.byId;
+        const fullById = (value.users.fullInfoById && typeof value.users.fullInfoById === 'object') ? value.users.fullInfoById : {};
+        const targetId = userId || selfFlagId;
+        if (targetId && byId[targetId]) {
+          candidates.set(targetId, mergeInto(candidates.get(targetId) || {}, byId[targetId]));
+        }
+        if (targetId && fullById[targetId]) {
+          candidates.set(targetId, mergeInto(candidates.get(targetId) || {}, fullById[targetId]));
+        }
+        for (const uid of Object.keys(byId)) {
+          const u = byId[uid];
+          if (u && typeof u === 'object' && (u.isSelf === true || u.self === true || (u.pFlags && u.pFlags.self))) {
+            selfFlagId = String(u.id || uid);
+            candidates.set(selfFlagId, mergeInto(candidates.get(selfFlagId) || {}, u));
+            if (fullById[selfFlagId]) {
+              candidates.set(selfFlagId, mergeInto(candidates.get(selfFlagId) || {}, fullById[selfFlagId]));
+            }
+          }
+        }
+        return;
+      }
       if (isUserLike(value, keyHint)) {
         const id = String(value.id || value.userId || value.user_id || keyHint);
         const merged = mergeInto(candidates.get(id) || {}, value);
@@ -135,7 +160,7 @@ async () => {
     const id = chosenId();
     if (!id) return false;
     const u = candidates.get(id);
-    return !!(u && (u.phone || u.phoneNumber) && (usernameOf(u) || u.first_name || u.firstName));
+    return !!(u && usernameOf(u) && (u.phone || u.phoneNumber) && (u.first_name || u.firstName) && (u.about || u.bio));
   };
   const pickSelf = () => {
     const id = chosenId();
@@ -230,7 +255,7 @@ async () => {
   if (profile && (profile.id || profile.userId || profile.user_id)) userId = String(profile.id || profile.userId || profile.user_id);
 
   let photo = '';
-  const avatar = document.querySelector('.btn-menu-toggle img, .sidebar-header img.avatar-photo, .avatar-photo, #column-left .sidebar-header img, .chatlist-top img');
+  const avatar = document.querySelector('.btn-menu-toggle img, .sidebar-header img.avatar-photo, .avatar-photo, #column-left .sidebar-header img, .chatlist-top img, .LeftMainHeader img, .Avatar img.avatar-media');
   if (avatar && avatar.src) {
     try {
       const canvas = document.createElement('canvas');
@@ -245,6 +270,25 @@ async () => {
   if (!photo && profile) {
     const uri = profile.avatarUri || profile.avatarUrl || (typeof profile.avatar === 'string' ? profile.avatar : '');
     if (uri) photo = await photoFromSrc(uri);
+  }
+  if (!photo && userId && typeof caches !== 'undefined') {
+    try {
+      const cache = await timeout(caches.open('tt-media-avatars'), 1500);
+      if (cache) {
+        const keys = await timeout(cache.keys(), 1500) || [];
+        const match = keys.find((req) => req && req.url && req.url.includes('avatar' + userId));
+        if (match) {
+          const resp = await timeout(cache.match(match), 1500);
+          if (resp) {
+            const blob = await timeout(resp.blob(), 1500);
+            if (blob) {
+              const data = await blobToData(blob);
+              if (data.startsWith('data:image')) photo = data;
+            }
+          }
+        }
+      }
+    } catch (e) {}
   }
   if (!photo) {
     try {
