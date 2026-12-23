@@ -331,7 +331,7 @@ def work_once() -> None:
         try:
             telegram.send_opener(row["endpoint"], target, opener["messages"])
         except telegram.UserNotFound:
-            finish_lead(leads, lead, lead_id, "not_found", "Telegram search found no exact @" + target + ".", "")
+            finish_lead(leads, lead, lead_id, "not_found", "Telegram found no exact @" + target + ".", "")
             mark_account(row["username"], False)
             note(f"@{target} was not found.")
             return

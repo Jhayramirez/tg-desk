@@ -31,7 +31,7 @@
 <body>
 <main>
     <h1>Telegram desk</h1>
-    <p>Leave AdsPower or Linken open with Telegram Web. The desk reads each open account without opening Settings and pulls usernames from 21snaps.</p>
+    <p>Leave AdsPower or Linken open with Telegram Web. The desk reads each open account and sends openers inside that Telegram, without searching or switching the chat.</p>
     <div class="vps">
         <label for="vps">VPS name</label>
         <p>Default is UNKNOWN. When you save a VPS later, for example 127.0.0.1:7777, the same Telegram cards update. They are not added again.</p>
@@ -74,7 +74,7 @@ async function refresh() {
     const runState = document.getElementById('run-state');
     runState.className = 'run-state ' + (running ? 'on' : 'off');
     runState.querySelector('span').textContent = running ? 'Running' : 'Stopped';
-    document.getElementById('mode').textContent = (running ? 'Worker is running.' : 'Worker is stopped.') + ' Pulling usernames from 21snaps and sending openers.';
+    document.getElementById('mode').textContent = (running ? 'Worker is running.' : 'Worker is stopped.') + ' Pulling usernames from 21snaps and sending openers inside the open Telegram.';
     document.getElementById('rows').innerHTML = (state.accounts || []).map(row => `<tr>
         <td>${vps || 'UNKNOWN'}</td>
         <td>${row.browser || ''}</td>

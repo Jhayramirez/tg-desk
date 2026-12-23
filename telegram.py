@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import time
+import urllib.request
+from urllib.parse import urlparse
 
 from playwright.sync_api import sync_playwright
+from websocket import create_connection
 
 PROFILE_CACHE: dict[str, tuple[float, dict]] = {}
 PROFILE_CACHE_SECONDS = 90
@@ -380,51 +384,240 @@ class UserNotFound(RuntimeError):
     pass
 
 
-FIND_USERNAME_JS = r"""
-(target) => {
-  const want = '@' + String(target || '').replace(/^@/, '').toLowerCase();
-  const rows = Array.from(document.querySelectorAll('.ListItem.chat-item-clickable, .search-result, .chatlist-chat, .ListItem'));
-  return rows.findIndex((row) => {
-    const handles = ((row.innerText || '').toLowerCase().match(/@[a-z0-9_]{4,32}/g) || []);
-    return handles.includes(want);
-  });
+# Web K keeps its managers on the page. Resolve the username and send there,
+# without opening Search or switching the visible chat.
+K_SEND_JS = r"""
+async ({ username, messages, send }) => {
+  const managers = window.rootScope && window.rootScope.managers;
+  if (!managers || !managers.appUsersManager || !managers.appMessagesManager) {
+    return { ok: false, error: 'Telegram Web K is not ready.' };
+  }
+  const clean = String(username || '').replace(/^@/, '');
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const errText = (err) => {
+    if (!err) return '';
+    if (typeof err === 'string') return err;
+    return String(err.type || err.message || err);
+  };
+  const missing = (text) => /USERNAME_NOT_OCCUPIED|USERNAME_INVALID|USERNAME_NOT_FOUND/i.test(text);
+
+  let peer;
+  try {
+    peer = await managers.appUsersManager.resolveUsername(clean);
+  } catch (err) {
+    const text = errText(err);
+    if (missing(text)) return { ok: false, notFound: true, error: text };
+    return { ok: false, error: text || 'Username lookup failed.' };
+  }
+  if (peer == null || peer === false) return { ok: false, notFound: true, error: 'No exact @' + clean };
+
+  let peerId = peer;
+  let kind = 'user';
+  if (typeof peer === 'object') {
+    kind = peer._ || (peer.pFlags && peer.pFlags.bot ? 'user' : 'user');
+    if (peer._ && peer._ !== 'user') return { ok: false, error: '@' + clean + ' is not a user.' };
+    const id = peer.id;
+    if (id && typeof id === 'object' && typeof id.toPeerId === 'function') peerId = id.toPeerId(false);
+    else peerId = id;
+  }
+  if (peerId == null || peerId === '') return { ok: false, notFound: true, error: 'No exact @' + clean };
+  if (!send) return { ok: true, chatId: String(peerId), kind };
+
+  for (const text of messages || []) {
+    await managers.appMessagesManager.sendText({ peerId, text: String(text || '') });
+    await sleep(800);
+  }
+  return { ok: true, chatId: String(peerId), kind };
 }
 """
 
 
-def send_opener(endpoint: str, username: str, messages: list[str]) -> None:
+# Web A keeps the logged-in API inside a GramJS worker. Call that worker
+# directly so the open chat on screen does not change.
+A_WORKER_JS = r"""
+async ({ username, messages, send }) => {
+  const call = (name, args) => new Promise((resolve, reject) => {
+    const messageId = 'desk-' + Date.now().toString(16) + '-' + Math.random().toString(16).slice(2);
+    const orig = self.postMessage;
+    const timer = setTimeout(() => {
+      self.postMessage = orig;
+      reject(new Error('Telegram worker timed out.'));
+    }, 20000);
+    self.postMessage = function(data, transfer) {
+      try {
+        const payloads = data && data.payloads || [];
+        for (const payload of payloads) {
+          if (!payload || payload.messageId !== messageId || payload.type !== 'methodResponse') continue;
+          clearTimeout(timer);
+          self.postMessage = orig;
+          if (payload.error) {
+            const err = new Error(payload.error.message || 'Telegram call failed.');
+            err.code = payload.error.code;
+            reject(err);
+          } else {
+            resolve(payload.response);
+          }
+          break;
+        }
+      } catch (e) {}
+      return orig.apply(this, arguments);
+    };
+    if (typeof self.onmessage !== 'function') {
+      clearTimeout(timer);
+      self.postMessage = orig;
+      reject(new Error('Telegram worker is not ready.'));
+      return;
+    }
+    self.onmessage({ data: { payloads: [{ type: 'callMethod', messageId, name, args }] } });
+  });
+
+  const clean = String(username || '').replace(/^@/, '');
+  const missing = (text) => /USERNAME_NOT_OCCUPIED|USERNAME_INVALID|USERNAME_NOT_FOUND/i.test(text);
+  let resolved;
+  try {
+    resolved = await call('getChatByUsername', [clean]);
+  } catch (err) {
+    const text = String(err && err.message || err || '');
+    if (missing(text)) return { ok: false, notFound: true, error: text };
+    return { ok: false, error: text || 'Username lookup failed.' };
+  }
+  const chat = resolved && resolved.chat;
+  if (!chat || chat.id == null) return { ok: false, notFound: true, error: 'No exact @' + clean };
+  if (chat.type && chat.type !== 'chatTypePrivate') return { ok: false, error: '@' + clean + ' is not a user.' };
+  if (!send) return { ok: true, chatId: String(chat.id), kind: chat.type || 'chatTypePrivate' };
+
+  const textOf = (msg) => {
+    const content = msg && msg.content;
+    const text = content && content.text;
+    if (typeof text === 'string') return text;
+    return text && text.text ? String(text.text) : '';
+  };
+  const sentText = async (want) => {
+    const history = await call('fetchMessages', [{ chat, threadId: -1, offsetId: 0, addOffset: 0, limit: 8 }]);
+    const rows = Array.isArray(history) ? history : ((history && history.messages) || []);
+    return rows.some((msg) => msg && msg.isOutgoing && textOf(msg) === want);
+  };
+
+  for (const text of messages || []) {
+    const want = String(text || '');
+    // Web A sendMessage finishes the server send and returns nothing.
+    await call('sendMessage', [{ chat, text: want }]);
+    let confirmed = false;
+    for (let i = 0; i < 8; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      try {
+        if (await sentText(want)) { confirmed = true; break; }
+      } catch (e) {}
+    }
+    if (!confirmed) return { ok: false, error: 'Telegram did not confirm the message.' };
+  }
+  return { ok: true, chatId: String(chat.id), kind: chat.type || 'chatTypePrivate' };
+}
+"""
+
+
+def _debug_http(endpoint: str) -> str:
+    raw = str(endpoint or "").strip()
+    if raw.startswith("ws://") or raw.startswith("wss://"):
+        parsed = urlparse(raw)
+        scheme = "https" if raw.startswith("wss://") else "http"
+        return f"{scheme}://{parsed.hostname}:{parsed.port}"
+    return raw.rstrip("/")
+
+
+def _worker_debugger_url(endpoint: str) -> str:
+    base = _debug_http(endpoint)
+    with urllib.request.urlopen(base + "/json/list", timeout=5) as resp:
+        rows = json.loads(resp.read().decode() or "[]")
+    for row in rows if isinstance(rows, list) else []:
+        url = str(row.get("url") or "")
+        if row.get("type") != "worker" or "web.telegram.org" not in url:
+            continue
+        if "service.worker" in url or "sharedState" in url:
+            continue
+        if "/worker-" in url or url.rstrip("/").endswith("/worker.js"):
+            debugger = str(row.get("webSocketDebuggerUrl") or "")
+            if debugger:
+                return debugger
+    return ""
+
+
+def _worker_evaluate(debugger_url: str, payload: dict) -> dict:
+    ws = create_connection(debugger_url, timeout=30)
+    try:
+        expression = "(" + A_WORKER_JS + ")(" + json.dumps(payload) + ")"
+        ws.send(json.dumps({
+            "id": 1,
+            "method": "Runtime.evaluate",
+            "params": {
+                "expression": expression,
+                "awaitPromise": True,
+                "returnByValue": True,
+            },
+        }))
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            raw = json.loads(ws.recv())
+            if raw.get("id") != 1:
+                continue
+            result = raw.get("result") or {}
+            if raw.get("error"):
+                raise RuntimeError(str(raw["error"])[:180])
+            details = result.get("exceptionDetails") or {}
+            if details:
+                text = ((details.get("exception") or {}).get("description") or details.get("text") or "Telegram worker failed.")
+                raise RuntimeError(str(text)[:180])
+            value = (result.get("result") or {}).get("value")
+            return value if isinstance(value, dict) else {}
+        raise RuntimeError("Telegram worker timed out.")
+    finally:
+        ws.close()
+
+
+def _is_web_k(page) -> bool:
+    url = page.url or ""
+    if "/k/" in url:
+        return True
+    try:
+        return bool(page.evaluate("() => !!(window.rootScope && window.rootScope.managers)"))
+    except Exception:
+        return False
+
+
+def _deliver(endpoint: str, username: str, messages: list[str], send: bool) -> dict:
     clean = str(username or "").strip().lstrip("@")
+    if not clean:
+        raise UserNotFound("Username is empty.")
+    payload = {"username": clean, "messages": list(messages or []), "send": bool(send)}
     with sync_playwright() as play:
         browser = play.chromium.connect_over_cdp(endpoint)
         page = _telegram_page(browser)
         if page is None:
             raise RuntimeError("No Telegram tab in this browser.")
 
-        box_sel = '#editable-message-text, .input-message-input[contenteditable="true"], div[contenteditable="true"][aria-label*="Message"]'
-        search = page.locator('#telegram-search-input, .input-search-input, input[placeholder="Search"]').first
-        search.wait_for(state="visible", timeout=10000)
-        search.click()
-        search.fill("")
-        search.fill("@" + clean)
+        if _is_web_k(page):
+            result = page.evaluate(K_SEND_JS, payload) or {}
+        else:
+            debugger = ""
+            for _ in range(16):
+                debugger = _worker_debugger_url(endpoint)
+                if debugger:
+                    break
+                page.wait_for_timeout(250)
+            if not debugger:
+                raise RuntimeError("Telegram Web A worker is not ready.")
+            result = _worker_evaluate(debugger, payload)
 
-        index = -1
-        for _ in range(8):
-            page.wait_for_timeout(700)
-            index = page.evaluate(FIND_USERNAME_JS, clean)
-            if isinstance(index, int) and index >= 0:
-                break
-        if not isinstance(index, int) or index < 0:
-            raise UserNotFound("Telegram search found no exact @" + clean)
+    if result.get("notFound"):
+        raise UserNotFound(result.get("error") or ("Telegram found no exact @" + clean))
+    if not result.get("ok"):
+        raise RuntimeError(result.get("error") or "Telegram send failed.")
+    return result
 
-        row = page.locator('.ListItem.chat-item-clickable, .search-result, .chatlist-chat, .ListItem').nth(index)
-        row.click(timeout=8000)
-        page.wait_for_timeout(1500)
 
-        box = page.locator(box_sel).last
-        box.wait_for(state="visible", timeout=15000)
-        for message in messages:
-            box.click()
-            page.keyboard.insert_text(message)
-            page.wait_for_timeout(250)
-            page.keyboard.press("Enter")
-            page.wait_for_timeout(900)
+def resolve_username(endpoint: str, username: str) -> dict:
+    return _deliver(endpoint, username, [], send=False)
+
+
+def send_opener(endpoint: str, username: str, messages: list[str]) -> None:
+    _deliver(endpoint, username, messages, send=True)
