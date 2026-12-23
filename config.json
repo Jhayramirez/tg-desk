@@ -1,0 +1,10 @@
+{
+  "snaps_url": "https://21snaps.laravel.cloud",
+  "secret": "tgdesk-7f3c1a9e2b84d6c0",
+  "adspower": "http://local.adspower.net:50325",
+  "linken_port": 40080,
+  "port": 8765,
+  "dry_run": true,
+  "lead_source": "hardcoded",
+  "usernames": []
+}

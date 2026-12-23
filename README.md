@@ -1,0 +1,44 @@
+# Telegram desk
+
+Local app for Telegram Web windows that are already open in AdsPower or Linken Sphere.
+
+It reads each logged-in account, then reports the photo, number, username, and status to the 21snaps dashboard.
+
+Dashboard: https://21snaps.laravel.cloud/tg-desk
+
+## Usernames
+
+For now the list is hardcoded in `config.json`:
+
+```json
+"lead_source": "hardcoded",
+"usernames": ["exampleuser"]
+```
+
+Later, set `"lead_source"` to `"snaps"` and the desk will claim usernames from the 21snaps dashboard.
+
+## Windows
+
+1. Install Python from python.org and tick **Add python.exe to PATH**.
+2. Open AdsPower and leave the Telegram profiles open.
+3. Double-click `start.bat`.
+
+Or in Command Prompt:
+
+```bat
+py -m pip install -r requirements.txt
+py -m playwright install chromium
+py desk.py
+```
+
+Then open http://127.0.0.1:8765 on that PC. The account cards show up on the 21snaps dashboard.
+
+## Mac
+
+```bash
+python3 -m pip install -r requirements.txt
+python3 -m playwright install chromium
+python3 desk.py
+```
+
+Dry run is on by default. The desk marks a username done and does not send a message. Turn dry run off only when you want openers sent.

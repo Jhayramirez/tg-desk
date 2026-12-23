@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Telegram desk</title>
+    <style>
+        body { margin: 0; background: #12141a; color: #e8eaed; font: 15px/1.45 ui-sans-serif, system-ui, sans-serif; }
+        main { max-width: 920px; margin: 0 auto; padding: 28px 18px 50px; }
+        h1 { margin: 0 0 6px; }
+        p { color: #9aa3b2; }
+        button { background: #5865f2; color: white; border: 0; border-radius: 8px; padding: 8px 12px; margin-right: 8px; font-weight: 600; }
+        button.ghost { background: #2a3140; }
+        table { width: 100%; border-collapse: collapse; margin-top: 14px; }
+        th, td { text-align: left; padding: 8px 6px; border-top: 1px solid #2a3140; }
+        .ok { color: #3dd68c; } .bad { color: #ff6b6b; } .wait { color: #f0c14b; }
+        pre { white-space: pre-wrap; color: #c5cdd8; }
+        label { color: #c5cdd8; }
+    </style>
+</head>
+<body>
+<main>
+    <h1>Telegram desk</h1>
+    <p>Leave AdsPower or Linken open with Telegram Web. Usernames are hardcoded in config.json for now. Later they can be pulled from 21snaps.</p>
+    <p>
+        <button onclick="post('/api/start')">Start</button>
+        <button class="ghost" onclick="post('/api/stop')">Stop</button>
+        <button class="ghost" onclick="post('/api/scan')">Scan now</button>
+        <label><input id="dry" type="checkbox" onchange="post('/api/dry-run', {dry_run: this.checked})"> Dry run</label>
+    </p>
+    <p id="mode"></p>
+    <table>
+        <thead><tr><th>Browser</th><th>Profile</th><th>Telegram</th><th>Status</th></tr></thead>
+        <tbody id="rows"></tbody>
+    </table>
+    <h2>Hardcoded usernames</h2>
+    <table>
+        <thead><tr><th>Username</th><th>Status</th><th>Account</th><th>Note</th></tr></thead>
+        <tbody id="leads"></tbody>
+    </table>
+    <h2>Log</h2>
+    <pre id="log"></pre>
+</main>
+<script>
+async function post(path, body) {
+    await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+    refresh();
+}
+async function refresh() {
+    const state = await (await fetch('/api/state')).json();
+    document.getElementById('dry').checked = !!state.dry_run;
+    document.getElementById('mode').textContent = (state.running ? 'Worker is running.' : 'Worker is stopped.') + (state.dry_run ? ' Dry run is on, so nothing is sent.' : ' Dry run is off.') + ' Username source: ' + (state.lead_source || 'hardcoded') + '.';
+    document.getElementById('rows').innerHTML = (state.accounts || []).map(row => `<tr>
+        <td>${row.browser || ''}</td>
+        <td>${row.profile || ''}</td>
+        <td>${row.username ? '@' + row.username : '—'}</td>
+        <td class="${row.status === 'ok' ? 'ok' : 'bad'}">${row.status || ''}${row.detail ? ' · ' + row.detail : ''}</td>
+    </tr>`).join('') || '<tr><td colspan="4">No open AdsPower or Linken browser answered.</td></tr>';
+    document.getElementById('leads').innerHTML = (state.leads || []).map(row => `<tr>
+        <td>@${row.username || ''}</td>
+        <td class="${row.status === 'done' ? 'ok' : (row.status === 'failed' ? 'bad' : 'wait')}">${row.status || ''}</td>
+        <td>${row.claimed_by ? '@' + row.claimed_by : '—'}</td>
+        <td>${row.note || '—'}</td>
+    </tr>`).join('') || '<tr><td colspan="4">No usernames in config.json yet.</td></tr>';
+    document.getElementById('log').textContent = (state.log || []).join('\n');
+}
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>

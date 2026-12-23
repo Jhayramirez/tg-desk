@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""Local Telegram desk. Open AdsPower or Linken browsers stay open; this attaches to them."""
+
+from __future__ import annotations
+
+import json
+import random
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import date
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import browsers
+import telegram
+
+ROOT = Path(__file__).resolve().parent
+CONFIG = json.loads((ROOT / "config.json").read_text())
+LEADS_PATH = ROOT / "leads.json"
+STATE = {
+    "running": False,
+    "dry_run": bool(CONFIG.get("dry_run", True)),
+    "lead_source": CONFIG.get("lead_source") or "hardcoded",
+    "accounts": [],
+    "leads": [],
+    "log": [],
+}
+LOCK = threading.Lock()
+SCAN_LOCK = threading.Lock()
+ACCOUNT_LIMITS: dict[str, dict] = {}
+
+
+def note(text: str) -> None:
+    with LOCK:
+        STATE["log"] = ([time.strftime("%H:%M:%S") + "  " + text] + STATE["log"])[:80]
+
+
+def snaps(path: str, payload: dict | None = None):
+    url = CONFIG["snaps_url"].rstrip("/") + path
+    data = None if payload is None else json.dumps(payload).encode()
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "X-Tg-Desk-Secret": CONFIG["secret"],
+        },
+        method="GET" if payload is None else "POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=70) as resp:
+            return resp.status, read_json(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        return exc.code, read_json(exc.read().decode())
+    except urllib.error.URLError as exc:
+        return 0, {"reason": str(exc.reason)[:180]}
+
+
+def read_json(body: str) -> dict:
+    start = body.find("{")
+    if start < 0:
+        return {"reason": body[:180]}
+    try:
+        parsed = json.loads(body[start:])
+    except json.JSONDecodeError:
+        return {"reason": body[:180]}
+    return parsed if isinstance(parsed, dict) else {"reason": body[:180]}
+
+
+def clean_username(value: str) -> str:
+    return str(value or "").strip().lstrip("@").lower()
+
+
+def reload_config() -> None:
+    CONFIG.clear()
+    CONFIG.update(json.loads((ROOT / "config.json").read_text()))
+    STATE["lead_source"] = CONFIG.get("lead_source") or "hardcoded"
+
+
+def load_leads() -> list[dict]:
+    reload_config()
+    saved = []
+    if LEADS_PATH.exists():
+        try:
+            saved = json.loads(LEADS_PATH.read_text())
+        except json.JSONDecodeError:
+            saved = []
+    by_name = {
+        clean_username(row.get("username")): row
+        for row in saved
+        if isinstance(row, dict) and clean_username(row.get("username"))
+    }
+    leads = []
+    for raw in CONFIG.get("usernames") or []:
+        username = clean_username(raw)
+        if not username:
+            continue
+        row = by_name.get(username) or {"username": username, "status": "waiting", "note": ""}
+        row["username"] = username
+        leads.append(row)
+    LEADS_PATH.write_text(json.dumps(leads, indent=2) + "\n")
+    with LOCK:
+        STATE["leads"] = leads
+    return leads
+
+
+def save_leads(leads: list[dict]) -> None:
+    LEADS_PATH.write_text(json.dumps(leads, indent=2) + "\n")
+    with LOCK:
+        STATE["leads"] = leads
+
+
+def settings() -> dict:
+    code, body = snaps("/api/tg-desk/settings")
+    if code == 200 and body.get("daily_min") is not None:
+        return body
+    return {
+        "daily_min": 8,
+        "daily_max": 15,
+        "interval_min": 180,
+        "interval_max": 420,
+    }
+
+
+def allow_account(username: str) -> str:
+    today = date.today().isoformat()
+    limits = ACCOUNT_LIMITS.get(username)
+    conf = settings()
+    if not limits or limits.get("day") != today:
+        limits = {
+            "day": today,
+            "adds": 0,
+            "cap": random.randint(int(conf["daily_min"]), int(conf["daily_max"])),
+            "next_at": 0,
+        }
+        ACCOUNT_LIMITS[username] = limits
+    if limits["adds"] >= limits["cap"]:
+        return "Daily add cap reached."
+    if time.time() < limits["next_at"]:
+        return "Waiting for the next interval."
+    return ""
+
+
+def mark_account(username: str, counted: bool) -> None:
+    conf = settings()
+    limits = ACCOUNT_LIMITS.setdefault(username, {
+        "day": date.today().isoformat(),
+        "adds": 0,
+        "cap": random.randint(int(conf["daily_min"]), int(conf["daily_max"])),
+        "next_at": 0,
+    })
+    if counted:
+        limits["adds"] += 1
+    limits["next_at"] = time.time() + random.randint(int(conf["interval_min"]), int(conf["interval_max"]))
+
+
+def scan() -> list[dict]:
+    with SCAN_LOCK:
+        return _scan()
+
+
+def _scan() -> list[dict]:
+    found = []
+    for item in browsers.open_browsers(CONFIG):
+        row = dict(item)
+        try:
+            row.update(telegram.inspect(item["endpoint"]))
+        except Exception as exc:
+            row.update({"username": "", "status": "error", "detail": str(exc)[:180], "url": ""})
+        found.append(row)
+
+    report = []
+    for row in found:
+        username = clean_username(row.get("username") or "")
+        phone = "".join(ch for ch in str(row.get("phone") or "") if ch.isdigit())
+        user_id = str(row.get("user_id") or "")
+        key = username or (("phone" + phone) if phone else (("id" + user_id) if user_id else ""))
+        if not key:
+            continue
+        limits = ACCOUNT_LIMITS.get(username or key) or {}
+        report.append({
+            "username": key,
+            "name": row.get("name") or "",
+            "phone": phone,
+            "user_id": user_id,
+            "photo": row.get("photo") or "",
+            "browser": row.get("browser"),
+            "profile": row.get("profile"),
+            "status": row.get("status"),
+            "detail": row.get("detail"),
+            "adds_today": limits.get("adds") or 0,
+            "adds_cap": limits.get("cap"),
+        })
+    if report:
+        snaps("/api/tg-desk/accounts", {"accounts": report})
+
+    with LOCK:
+        STATE["accounts"] = found
+    load_leads()
+    return found
+
+
+def next_hardcoded_lead(leads: list[dict]) -> dict | None:
+    for row in leads:
+        if row.get("status") == "waiting":
+            return row
+    return None
+
+
+def work_once() -> None:
+    accounts = scan()
+    leads = load_leads()
+    for row in accounts:
+        if row.get("status") != "ok" or not row.get("username"):
+            continue
+
+        blocked = allow_account(row["username"])
+        if blocked:
+            continue
+
+        if STATE["lead_source"] == "snaps":
+            code, body = snaps("/api/tg-desk/claim", {"account": row["username"]})
+            lead = (body or {}).get("lead")
+            if code != 200 or not lead:
+                continue
+            target = lead["username"]
+            lead_id = lead["id"]
+        else:
+            lead = next_hardcoded_lead(leads)
+            if not lead:
+                note("No hardcoded usernames waiting.")
+                return
+            lead["status"] = "processing"
+            lead["claimed_by"] = row["username"]
+            save_leads(leads)
+            target = lead["username"]
+            lead_id = None
+
+        note(f"@{row['username']} claimed @{target}")
+        if STATE["dry_run"]:
+            finish_lead(leads, lead, lead_id, "done", "Dry run. Nothing was sent.", "")
+            mark_account(row["username"], True)
+            note(f"Dry run marked @{target} done.")
+            return
+
+        opener_code, opener = snaps("/api/tg-desk/opener", {"account": row["username"], "username": target})
+        if opener_code != 200 or not opener.get("ok"):
+            reason = (opener or {}).get("error") or "Opener failed."
+            finish_lead(leads, lead, lead_id, "failed", reason, "")
+            mark_account(row["username"], False)
+            note(reason)
+            return
+
+        try:
+            telegram.send_opener(row["endpoint"], target, opener["messages"])
+        except Exception as exc:
+            finish_lead(leads, lead, lead_id, "failed", str(exc)[:180], "")
+            mark_account(row["username"], False)
+            note(f"Send failed for @{target}: {exc}")
+            return
+
+        text = "\n".join(opener["messages"])
+        finish_lead(leads, lead, lead_id, "done", "Opener sent.", text)
+        mark_account(row["username"], True)
+        note(f"Sent opener to @{target}")
+        return
+
+
+def finish_lead(leads: list[dict], lead: dict, lead_id, status: str, note_text: str, opener: str) -> None:
+    if lead_id is not None:
+        snaps("/api/tg-desk/finish", {"id": lead_id, "status": status, "note": note_text, "opener": opener})
+        return
+    lead["status"] = status
+    lead["note"] = note_text
+    lead["opener"] = opener
+    save_leads(leads)
+
+
+def loop() -> None:
+    while True:
+        try:
+            if STATE["running"]:
+                work_once()
+            else:
+                scan()
+        except Exception as exc:
+            note(str(exc)[:180])
+        time.sleep(8)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        return
+
+    def _send(self, code: int, body: bytes, kind: str) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/api/state":
+            load_leads()
+            with LOCK:
+                payload = json.dumps(STATE).encode()
+            self._send(200, payload, "application/json")
+            return
+        page = (ROOT / "web" / "index.html").read_bytes()
+        self._send(200, page, "text/html; charset=utf-8")
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b"{}"
+        body = json.loads(raw or b"{}")
+        if self.path == "/api/start":
+            STATE["running"] = True
+            note("Worker started.")
+        elif self.path == "/api/stop":
+            STATE["running"] = False
+            note("Worker stopped.")
+        elif self.path == "/api/dry-run":
+            STATE["dry_run"] = bool(body.get("dry_run"))
+            note("Dry run is " + ("on." if STATE["dry_run"] else "off. Openers will be sent."))
+        elif self.path == "/api/scan":
+            scan()
+        self._send(200, b'{"ok":true}', "application/json")
+
+
+def main() -> None:
+    load_leads()
+    threading.Thread(target=loop, daemon=True).start()
+    port = int(CONFIG.get("port") or 8765)
+    print(f"Telegram desk on http://127.0.0.1:{port}")
+    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()
