@@ -552,9 +552,13 @@ async ({ username, messages, parts, send }) => {
   const rowsOf = (history) => Array.isArray(history) ? history : ((history && history.messages) || []);
   const loadRows = async () => rowsOf(await call('fetchMessages', [{ chat, threadId: -1, offsetId: 0, addOffset: 0, limit: 12 }]));
   const outgoingIds = (rows) => new Set(rows.filter((msg) => msg && msg.isOutgoing).map((msg) => msg.id));
-  const hasMedia = (msg) => {
-    const content = msg && msg.content;
-    return !!(content && (content.photo || content.video || content.audio || content.voice || content.document));
+  const finishedMedia = (msg) => {
+    if (!msg || msg.sendingState) return false;
+    const content = msg.content || {};
+    const media = content.photo || content.video || content.audio || content.voice || content.document;
+    if (!media || !media.id || media.id === 'temp') return false;
+    if (content.photo) return Array.isArray(media.sizes) && media.sizes.length > 0;
+    return true;
   };
   const bytesOf = (data) => {
     const raw = atob(String(data || ''));
@@ -574,8 +578,8 @@ async ({ username, messages, parts, send }) => {
     return { width: 1280, height: 720 };
   };
   const confirmNew = async (before, check) => {
-    for (let i = 0; i < 12; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 400));
+    for (let i = 0; i < 20; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
       try {
         const rows = await loadRows();
         if (rows.some((msg) => msg && msg.isOutgoing && !before.has(msg.id) && check(msg))) return true;
@@ -616,10 +620,10 @@ async ({ username, messages, parts, send }) => {
       if (part.type === 'audio') attachment.audio = { duration: 1 };
       try {
         await call('sendMessage', [{ chat, text: '', attachment }], true);
+        if (!await confirmNew(before, finishedMedia)) return { ok: false, error: 'Telegram did not finish uploading the media.' };
       } finally {
         URL.revokeObjectURL(blobUrl);
       }
-      if (!await confirmNew(before, hasMedia)) return { ok: false, error: 'Telegram did not confirm the media.' };
     }
   }
   return { ok: true, chatId: String(chat.id), kind: chat.type || 'chatTypePrivate' };
