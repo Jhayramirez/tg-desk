@@ -4,7 +4,6 @@
   "adspower": "http://local.adspower.net:50325",
   "linken_port": 40080,
   "port": 8765,
-  "dry_run": true,
   "lead_source": "snaps",
   "vps": "UNKNOWN"
 }

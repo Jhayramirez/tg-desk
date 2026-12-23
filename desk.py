@@ -33,7 +33,6 @@ def desk_id() -> str:
     return generated
 STATE = {
     "running": False,
-    "dry_run": bool(CONFIG.get("dry_run", True)),
     "lead_source": CONFIG.get("lead_source") or "snaps",
     "vps": str(CONFIG.get("vps") or "UNKNOWN"),
     "accounts": [],
@@ -301,10 +300,6 @@ def work_once() -> None:
         if row.get("status") != "ok" or not row.get("username"):
             continue
 
-        blocked = allow_account(row["username"])
-        if blocked:
-            continue
-
         if STATE["lead_source"] == "snaps":
             code, body = snaps("/api/tg-desk/claim", {"account": row["username"]})
             lead = (body or {}).get("lead")
@@ -323,12 +318,7 @@ def work_once() -> None:
             target = lead["username"]
             lead_id = None
 
-        note(f"@{row['username']} claimed @{target}")
-        if STATE["dry_run"]:
-            finish_lead(leads, lead, lead_id, "done", "Dry run. Nothing was sent.", "")
-            mark_account(row["username"], True)
-            note(f"Dry run marked @{target} done.")
-            return
+        note(f"@{row['username']} working @{target}")
 
         opener_code, opener = snaps("/api/tg-desk/opener", {"account": row["username"], "username": target})
         if opener_code != 200 or not opener.get("ok"):
@@ -340,6 +330,11 @@ def work_once() -> None:
 
         try:
             telegram.send_opener(row["endpoint"], target, opener["messages"])
+        except telegram.UserNotFound:
+            finish_lead(leads, lead, lead_id, "not_found", "Telegram search found no exact @" + target + ".", "")
+            mark_account(row["username"], False)
+            note(f"@{target} was not found.")
+            return
         except Exception as exc:
             finish_lead(leads, lead, lead_id, "failed", str(exc)[:180], "")
             mark_account(row["username"], False)
@@ -415,9 +410,6 @@ class Handler(BaseHTTPRequestHandler):
             if STATE["running"]:
                 STATE["running"] = False
                 note("Worker stopped.")
-        elif self.path == "/api/dry-run":
-            STATE["dry_run"] = bool(body.get("dry_run"))
-            note("Dry run is " + ("on." if STATE["dry_run"] else "off. Openers will be sent."))
         elif self.path == "/api/scan":
             scan()
         elif self.path == "/api/vps":

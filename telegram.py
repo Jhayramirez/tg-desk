@@ -376,6 +376,22 @@ def inspect(endpoint: str) -> dict:
         return data
 
 
+class UserNotFound(RuntimeError):
+    pass
+
+
+FIND_USERNAME_JS = r"""
+(target) => {
+  const want = '@' + String(target || '').replace(/^@/, '').toLowerCase();
+  const rows = Array.from(document.querySelectorAll('.ListItem.chat-item-clickable, .search-result, .chatlist-chat, .ListItem'));
+  return rows.findIndex((row) => {
+    const handles = ((row.innerText || '').toLowerCase().match(/@[a-z0-9_]{4,32}/g) || []);
+    return handles.includes(want);
+  });
+}
+"""
+
+
 def send_opener(endpoint: str, username: str, messages: list[str]) -> None:
     clean = str(username or "").strip().lstrip("@")
     with sync_playwright() as play:
@@ -385,59 +401,24 @@ def send_opener(endpoint: str, username: str, messages: list[str]) -> None:
             raise RuntimeError("No Telegram tab in this browser.")
 
         box_sel = '#editable-message-text, .input-message-input[contenteditable="true"], div[contenteditable="true"][aria-label*="Message"]'
-        base = "https://web.telegram.org/a/" if "/a/" in (page.url or "") else "https://web.telegram.org/k/"
+        search = page.locator('#telegram-search-input, .input-search-input, input[placeholder="Search"]').first
+        search.wait_for(state="visible", timeout=10000)
+        search.click()
+        search.fill("")
+        search.fill("@" + clean)
 
-        # Try direct hash open first.
-        try:
-            page.evaluate("(u) => { location.hash = '#@' + u; }", clean)
-        except Exception:
-            page.goto(f"{base}#@{clean}", wait_until="domcontentloaded", timeout=30000)
-        page.wait_for_timeout(2500)
+        index = -1
+        for _ in range(8):
+            page.wait_for_timeout(700)
+            index = page.evaluate(FIND_USERNAME_JS, clean)
+            if isinstance(index, int) and index >= 0:
+                break
+        if not isinstance(index, int) or index < 0:
+            raise UserNotFound("Telegram search found no exact @" + clean)
 
-        box = page.locator(box_sel).last
-        opened = False
-        try:
-            opened = box.is_visible()
-        except Exception:
-            opened = False
-
-        # Fallback: search @username in the Telegram search bar (needed on Web A).
-        if not opened:
-            search = page.locator('#telegram-search-input, .input-search-input, input[placeholder="Search"]').first
-            search.wait_for(state="visible", timeout=8000)
-            search.click()
-            search.fill("")
-            search.fill("@" + clean)
-            page.wait_for_timeout(2500)
-
-            clicked = False
-            for sel in [".ListItem.chat-item-clickable.search-result", ".search-result", ".chatlist-chat"]:
-                try:
-                    loc = page.locator(sel).first
-                    if loc.is_visible():
-                        loc.click(timeout=8000)
-                        clicked = True
-                        break
-                except Exception:
-                    continue
-            if not clicked:
-                try:
-                    clicked = page.evaluate(
-                        """() => {
-                          const el = document.querySelector('.search-result, .ListItem.chat-item-clickable');
-                          if (el) { el.click(); return true; }
-                          return false;
-                        }"""
-                    )
-                except Exception:
-                    clicked = False
-            if not clicked:
-                raise RuntimeError("Telegram search found no user @" + clean)
-            page.wait_for_timeout(1800)
-
-        body = (page.inner_text("body") or "").lower()
-        if "no user" in body or "username not found" in body or "doesn't exist" in body:
-            raise RuntimeError("Telegram has no user @" + clean)
+        row = page.locator('.ListItem.chat-item-clickable, .search-result, .chatlist-chat, .ListItem').nth(index)
+        row.click(timeout=8000)
+        page.wait_for_timeout(1500)
 
         box = page.locator(box_sel).last
         box.wait_for(state="visible", timeout=15000)
