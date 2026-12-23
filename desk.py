@@ -337,11 +337,18 @@ class Handler(BaseHTTPRequestHandler):
         return
 
     def _send(self, code: int, body: bytes, kind: str) -> None:
-        self.send_response(code)
-        self.send_header("Content-Type", kind)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return
+        except OSError as exc:
+            if getattr(exc, "winerror", None) in {10053, 10054} or exc.errno in {32, 104}:
+                return
+            raise
 
     def do_GET(self):
         if self.path == "/api/state":
