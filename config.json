@@ -5,7 +5,6 @@
   "linken_port": 40080,
   "port": 8765,
   "dry_run": true,
-  "lead_source": "hardcoded",
-  "vps": "UNKNOWN",
-  "usernames": []
+  "lead_source": "snaps",
+  "vps": "UNKNOWN"
 }

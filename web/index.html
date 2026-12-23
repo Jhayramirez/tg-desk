@@ -26,7 +26,7 @@
 <body>
 <main>
     <h1>Telegram desk</h1>
-    <p>Leave AdsPower or Linken open with Telegram Web. The desk reads each open account without opening Settings. Usernames are hardcoded in config.json for now. Later they can be pulled from 21snaps.</p>
+    <p>Leave AdsPower or Linken open with Telegram Web. The desk reads each open account without opening Settings and pulls usernames from 21snaps.</p>
     <div class="vps">
         <label for="vps">VPS name</label>
         <p>Default is UNKNOWN. When you save a VPS later, for example 127.0.0.1:7777, the same Telegram cards update. They are not added again.</p>
@@ -44,11 +44,6 @@
     <table>
         <thead><tr><th>VPS</th><th>Browser</th><th>Profile</th><th>Telegram</th><th>Name</th><th>Phone</th><th>Status</th></tr></thead>
         <tbody id="rows"></tbody>
-    </table>
-    <h2>Hardcoded usernames</h2>
-    <table>
-        <thead><tr><th>Username</th><th>Status</th><th>Account</th><th>Note</th></tr></thead>
-        <tbody id="leads"></tbody>
     </table>
     <h2>Log</h2>
     <pre id="log"></pre>
@@ -69,7 +64,7 @@ async function refresh() {
     }
     document.getElementById('vps-status').textContent = 'This desk reports as ' + (vps || 'UNKNOWN') + '.';
     document.getElementById('dry').checked = !!state.dry_run;
-    document.getElementById('mode').textContent = (state.running ? 'Worker is running.' : 'Worker is stopped.') + (state.dry_run ? ' Dry run is on, so nothing is sent.' : ' Dry run is off.') + ' Username source: ' + (state.lead_source || 'hardcoded') + '.';
+    document.getElementById('mode').textContent = (state.running ? 'Worker is running.' : 'Worker is stopped.') + (state.dry_run ? ' Dry run is on, so nothing is sent.' : ' Dry run is off.') + ' Pulling usernames from 21snaps.';
     document.getElementById('rows').innerHTML = (state.accounts || []).map(row => `<tr>
         <td>${vps || 'UNKNOWN'}</td>
         <td>${row.browser || ''}</td>
@@ -79,12 +74,6 @@ async function refresh() {
         <td>${row.phone ? '+' + String(row.phone).replace(/^\+/, '') : '—'}</td>
         <td class="${row.status === 'ok' ? 'ok' : 'bad'}">${row.status || ''}${row.detail ? ' · ' + row.detail : ''}</td>
     </tr>`).join('') || '<tr><td colspan="7">No open AdsPower or Linken browser answered.</td></tr>';
-    document.getElementById('leads').innerHTML = (state.leads || []).map(row => `<tr>
-        <td>@${row.username || ''}</td>
-        <td class="${row.status === 'done' ? 'ok' : (row.status === 'failed' ? 'bad' : 'wait')}">${row.status || ''}</td>
-        <td>${row.claimed_by ? '@' + row.claimed_by : '—'}</td>
-        <td>${row.note || '—'}</td>
-    </tr>`).join('') || '<tr><td colspan="4">No usernames in config.json yet.</td></tr>';
     document.getElementById('log').textContent = (state.log || []).join('\n');
 }
 refresh();

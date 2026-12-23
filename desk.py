@@ -34,7 +34,7 @@ def desk_id() -> str:
 STATE = {
     "running": False,
     "dry_run": bool(CONFIG.get("dry_run", True)),
-    "lead_source": CONFIG.get("lead_source") or "hardcoded",
+    "lead_source": CONFIG.get("lead_source") or "snaps",
     "vps": str(CONFIG.get("vps") or "UNKNOWN"),
     "accounts": [],
     "leads": [],
@@ -120,7 +120,7 @@ def save_vps(value: str) -> str:
 def reload_config() -> None:
     CONFIG.clear()
     CONFIG.update(json.loads((ROOT / "config.json").read_text()))
-    STATE["lead_source"] = CONFIG.get("lead_source") or "hardcoded"
+    STATE["lead_source"] = CONFIG.get("lead_source") or "snaps"
     STATE["vps"] = clean_vps(CONFIG.get("vps") or "UNKNOWN")
 
 
