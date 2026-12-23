@@ -377,23 +377,72 @@ def inspect(endpoint: str) -> dict:
 
 
 def send_opener(endpoint: str, username: str, messages: list[str]) -> None:
+    clean = str(username or "").strip().lstrip("@")
     with sync_playwright() as play:
         browser = play.chromium.connect_over_cdp(endpoint)
         page = _telegram_page(browser)
         if page is None:
             raise RuntimeError("No Telegram tab in this browser.")
 
+        box_sel = '#editable-message-text, .input-message-input[contenteditable="true"], div[contenteditable="true"][aria-label*="Message"]'
         base = "https://web.telegram.org/a/" if "/a/" in (page.url or "") else "https://web.telegram.org/k/"
-        page.goto(f"{base}#@{username}", wait_until="domcontentloaded", timeout=30000)
+
+        # Try direct hash open first.
+        try:
+            page.evaluate("(u) => { location.hash = '#@' + u; }", clean)
+        except Exception:
+            page.goto(f"{base}#@{clean}", wait_until="domcontentloaded", timeout=30000)
         page.wait_for_timeout(2500)
+
+        box = page.locator(box_sel).last
+        opened = False
+        try:
+            opened = box.is_visible()
+        except Exception:
+            opened = False
+
+        # Fallback: search @username in the Telegram search bar (needed on Web A).
+        if not opened:
+            search = page.locator('#telegram-search-input, .input-search-input, input[placeholder="Search"]').first
+            search.wait_for(state="visible", timeout=8000)
+            search.click()
+            search.fill("")
+            search.fill("@" + clean)
+            page.wait_for_timeout(2500)
+
+            clicked = page.evaluate(
+                """(target) => {
+                  const want = '@' + target.toLowerCase();
+                  const items = Array.from(document.querySelectorAll('.ListItem, .chatlist-chat, .search-group .ListItem, [role="button"]'));
+                  for (const el of items) {
+                    const txt = (el.innerText || '').toLowerCase();
+                    if (txt.includes(want)) {
+                      el.click();
+                      return true;
+                    }
+                  }
+                  const first = document.querySelector('.search-section .ListItem, .chatlist-chat');
+                  if (first) {
+                    first.click();
+                    return true;
+                  }
+                  return false;
+                }""",
+                clean,
+            )
+            if not clicked:
+                raise RuntimeError("Telegram search found no user @" + clean)
+            page.wait_for_timeout(1500)
+
         body = (page.inner_text("body") or "").lower()
         if "no user" in body or "username not found" in body or "doesn't exist" in body:
-            raise RuntimeError("Telegram has no user @" + username)
+            raise RuntimeError("Telegram has no user @" + clean)
 
-        box = page.locator('.input-message-input[contenteditable="true"], #editable-message-text, div[contenteditable="true"]').last
-        box.wait_for(timeout=15000)
+        box = page.locator(box_sel).last
+        box.wait_for(state="visible", timeout=15000)
         for message in messages:
             box.click()
-            box.fill(message)
+            page.keyboard.insert_text(message)
+            page.wait_for_timeout(250)
             page.keyboard.press("Enter")
-            page.wait_for_timeout(800)
+            page.wait_for_timeout(900)
