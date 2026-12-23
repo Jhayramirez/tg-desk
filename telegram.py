@@ -396,12 +396,14 @@ class PeerFlood(RuntimeError):
 # Web K keeps its managers on the page. Resolve the username and send there,
 # without opening Search or switching the visible chat.
 K_SEND_JS = r"""
-async ({ username, messages, parts, send }) => {
+async ({ username, userId, name, messages, parts, send }) => {
   const managers = window.rootScope && window.rootScope.managers;
   if (!managers || !managers.appUsersManager || !managers.appMessagesManager) {
     return { ok: false, error: 'Telegram Web K is not ready.' };
   }
   const clean = String(username || '').replace(/^@/, '');
+  const wantId = String(userId || '').replace(/\D+/g, '');
+  const wantName = String(name || '').replace(/\s+/g, ' ').trim();
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const errText = (err) => {
     if (!err) return '';
@@ -410,26 +412,48 @@ async ({ username, messages, parts, send }) => {
   };
   const missing = (text) => /USERNAME_NOT_OCCUPIED|USERNAME_INVALID|USERNAME_NOT_FOUND/i.test(text);
 
+  const userNameOf = (user) => [user && (user.first_name || user.firstName), user && (user.last_name || user.lastName)].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+  const searchUsers = async (query) => {
+    if (!managers.appUsersManager.searchContacts) return [];
+    const found = await managers.appUsersManager.searchContacts(query, 20);
+    const ids = [...(found && found.my_results || []), ...(found && found.results || [])];
+    return ids.map((id) => managers.appUsersManager.getUser(id)).filter((user) => user && user.id != null);
+  };
   let peer;
-  try {
-    peer = await managers.appUsersManager.resolveUsername(clean);
-  } catch (err) {
-    const text = errText(err);
-    if (missing(text)) return { ok: false, notFound: true, error: text };
-    return { ok: false, error: text || 'Username lookup failed.' };
+  if (clean) {
+    try {
+      peer = await managers.appUsersManager.resolveUsername(clean);
+    } catch (err) {
+      const text = errText(err);
+      if (!missing(text) && !wantId && !wantName) return { ok: false, error: text || 'Username lookup failed.' };
+    }
   }
-  if (peer == null || peer === false) return { ok: false, notFound: true, error: 'No exact @' + clean };
+  if ((peer == null || peer === false) && wantId) {
+    const users = await searchUsers(wantId);
+    peer = users.find((user) => String(user.id) === wantId) || null;
+    if (!peer && managers.appUsersManager.getUser) {
+      const cached = managers.appUsersManager.getUser(wantId);
+      if (cached && String(cached.id) === wantId && (cached.first_name || cached.last_name || cached.username || cached.access_hash)) peer = cached;
+    }
+  }
+  if ((peer == null || peer === false) && wantName) {
+    const users = await searchUsers(wantName);
+    const matches = users.filter((user) => userNameOf(user).toLowerCase() === wantName.toLowerCase());
+    if (matches.length === 1) peer = matches[0];
+    else if (matches.length > 1) return { ok: false, error: 'More than one Telegram user matches that name.' };
+  }
+  if (peer == null || peer === false) return { ok: false, notFound: true, error: 'No exact match for ' + (clean ? '@' + clean : (wantId ? ('id ' + wantId) : (wantName || 'lead'))) };
 
   let peerId = peer;
   let kind = 'user';
   if (typeof peer === 'object') {
     kind = peer._ || (peer.pFlags && peer.pFlags.bot ? 'user' : 'user');
-    if (peer._ && peer._ !== 'user') return { ok: false, error: '@' + clean + ' is not a user.' };
+    if (peer._ && peer._ !== 'user') return { ok: false, error: (clean ? '@' + clean : (wantId || wantName || 'lead')) + ' is not a user.' };
     const id = peer.id;
     if (id && typeof id === 'object' && typeof id.toPeerId === 'function') peerId = id.toPeerId(false);
     else peerId = id;
   }
-  if (peerId == null || peerId === '') return { ok: false, notFound: true, error: 'No exact @' + clean };
+  if (peerId == null || peerId === '') return { ok: false, notFound: true, error: 'No exact match for ' + (clean ? '@' + clean : (wantId || wantName || 'lead')) };
   if (!send) return { ok: true, chatId: String(peerId), kind };
 
   const bytesOf = (data) => {
@@ -490,16 +514,23 @@ async () => {
 # Web A keeps the logged-in API inside a GramJS worker. Call that worker
 # directly so the open chat on screen does not change.
 A_WORKER_JS = r"""
-async ({ username, messages, parts, send }) => {
+async ({ username, userId, name, messages, parts, send }) => {
   let watchChatId = '';
   let sendError = '';
   const nativePost = self.postMessage.bind(self);
+  const foundUsers = [];
   const collectSendFailure = (data) => {
     const payloads = data && data.payloads || [];
     for (const payload of payloads) {
       if (!payload || payload.type !== 'updates' || !Array.isArray(payload.updates)) continue;
       for (const update of payload.updates) {
-        if (!update || update['@type'] !== 'updateMessageSendFailed') continue;
+        if (!update) continue;
+        if (update['@type'] === 'updateEntities' && update.users && typeof update.users === 'object') {
+          for (const user of Object.values(update.users)) {
+            if (user && user.id != null) foundUsers.push(user);
+          }
+        }
+        if (update['@type'] !== 'updateMessageSendFailed') continue;
         if (watchChatId && String(update.chatId) !== String(watchChatId)) continue;
         sendError = String(update.error || 'Telegram rejected the message.');
       }
@@ -547,8 +578,12 @@ async ({ username, messages, parts, send }) => {
 
   try {
   const clean = String(username || '').replace(/^@/, '');
+  const wantId = String(userId || '').replace(/\D+/g, '');
+  const wantName = String(name || '').replace(/\s+/g, ' ').trim();
   const missing = (text) => /USERNAME_NOT_OCCUPIED|USERNAME_INVALID|USERNAME_NOT_FOUND/i.test(text);
-  const lookup = async () => {
+  const label = clean ? ('@' + clean) : (wantId ? ('id ' + wantId) : (wantName || 'lead'));
+  const userNameOf = (user) => [user && (user.firstName || user.first_name), user && (user.lastName || user.last_name)].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+  const lookupUsername = async () => {
     let last = '';
     for (let i = 0; i < 3; i++) {
       try {
@@ -561,29 +596,67 @@ async ({ username, messages, parts, send }) => {
     }
     throw new Error(last || 'Username lookup failed.');
   };
+  const chatFromUser = async (user) => {
+    if (!user || user.id == null || !user.accessHash) return null;
+    try {
+      await call('fetchChat', [{ type: 'user', user: { id: String(user.id), accessHash: String(user.accessHash) } }]);
+    } catch (e) {}
+    return {
+      id: String(user.id),
+      accessHash: String(user.accessHash),
+      type: 'chatTypePrivate',
+      title: userNameOf(user),
+    };
+  };
+  const searchUsers = async (query) => {
+    foundUsers.length = 0;
+    const result = await call('searchChats', [{ query }]);
+    const ids = new Set([...(result && result.accountResultIds || []), ...(result && result.globalResultIds || [])].map(String));
+    for (let i = 0; i < 8; i++) {
+      const matched = foundUsers.filter((user) => user && (!ids.size || ids.has(String(user.id))));
+      if (matched.length) return matched;
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+    return foundUsers.filter((user) => user && user.id != null);
+  };
   let resolved;
-  try {
-    resolved = await lookup();
-  } catch (err) {
-    const text = String(err && err.message || err || '');
-    if (missing(text)) return { ok: false, notFound: true, error: text };
-    return { ok: false, error: text || 'Username lookup failed.' };
+  let chat;
+  if (clean) {
+    try {
+      resolved = await lookupUsername();
+      chat = resolved && resolved.chat;
+    } catch (err) {
+      const text = String(err && err.message || err || '');
+      if (!missing(text) && !wantId && !wantName) return { ok: false, error: text || 'Username lookup failed.' };
+    }
   }
-  let chat = resolved && resolved.chat;
-  if (!chat || chat.id == null) return { ok: false, notFound: true, error: 'No exact @' + clean };
-  if (chat.type && chat.type !== 'chatTypePrivate') return { ok: false, error: '@' + clean + ' is not a user.' };
+  if ((!chat || chat.id == null) && wantId) {
+    const users = await searchUsers(wantId);
+    const match = users.find((user) => String(user.id) === wantId);
+    chat = await chatFromUser(match);
+  }
+  if ((!chat || chat.id == null) && wantName) {
+    const users = await searchUsers(wantName);
+    const matches = users.filter((user) => userNameOf(user).toLowerCase() === wantName.toLowerCase());
+    if (matches.length === 1) chat = await chatFromUser(matches[0]);
+    else if (matches.length > 1) return { ok: false, error: 'More than one Telegram user matches that name.' };
+  }
+  if (!chat || chat.id == null) return { ok: false, notFound: true, error: 'No exact match for ' + label };
+  if (chat.type && chat.type !== 'chatTypePrivate') return { ok: false, error: label + ' is not a user.' };
   try {
     const full = await call('fetchFullUser', [{ id: String(chat.id), accessHash: chat.accessHash }]);
     if (full && full.fullInfo && full.fullInfo.isContactRequirePremium) {
       return { ok: false, error: 'This user only accepts messages from Premium accounts.' };
     }
-    const again = await lookup();
-    if (again && again.chat && again.chat.id != null) {
-      resolved = again;
-      chat = again.chat;
+    if (clean) {
+      const again = await lookupUsername();
+      if (again && again.chat && again.chat.id != null) {
+        resolved = again;
+        chat = again.chat;
+      }
     }
   } catch (e) {}
-  if (!chat.accessHash) return { ok: false, error: 'Telegram found @' + clean + ' but the chat is incomplete.' };
+  if (!chat.accessHash) return { ok: false, error: 'Telegram found ' + label + ' but the chat is incomplete.' };
   if (!send) return { ok: true, chatId: String(chat.id), kind: chat.type || 'chatTypePrivate' };
   watchChatId = String(chat.id);
 
@@ -973,12 +1046,32 @@ def _download_media(kind: str, url: str) -> dict:
     }
 
 
-def _deliver(endpoint: str, username: str, messages: list[str], send: bool, parts: list[dict] | None = None) -> dict:
-    clean = str(username or "").strip().lstrip("@")
-    if not clean:
-        raise UserNotFound("Username is empty.")
+def lead_label(lead: dict | str) -> str:
+    if isinstance(lead, str):
+        clean = lead.strip().lstrip("@")
+        return ("@" + clean) if clean else "lead"
+    username = str(lead.get("username") or "").strip().lstrip("@")
+    if username:
+        return "@" + username
+    user_id = "".join(ch for ch in str(lead.get("user_id") or "") if ch.isdigit())
+    if user_id:
+        return "id " + user_id
+    name = " ".join(str(lead.get("name") or "").split())
+    return name or "lead"
+
+
+def _deliver(endpoint: str, lead: dict | str, messages: list[str], send: bool, parts: list[dict] | None = None) -> dict:
+    if isinstance(lead, str):
+        lead = {"username": lead}
+    username = str(lead.get("username") or "").strip().lstrip("@")
+    user_id = "".join(ch for ch in str(lead.get("user_id") or "") if ch.isdigit())
+    name = " ".join(str(lead.get("name") or "").split())
+    if not username and not user_id and not name:
+        raise UserNotFound("Lead has no username, name, or Telegram id.")
     payload = {
-        "username": clean,
+        "username": username,
+        "userId": user_id,
+        "name": name,
         "messages": list(messages or []),
         "parts": list(parts or []),
         "send": bool(send),
@@ -1008,7 +1101,7 @@ def _deliver(endpoint: str, username: str, messages: list[str], send: bool, part
                 result = _worker_evaluate(debugger, payload)
 
     if result.get("notFound"):
-        raise UserNotFound(result.get("error") or ("Telegram found no exact @" + clean))
+        raise UserNotFound(result.get("error") or ("Telegram found no exact match for " + lead_label(lead)))
     error = str(result.get("error") or "")
     if "PEER_FLOOD" in error.upper():
         raise PeerFlood(error or "PEER_FLOOD")
@@ -1017,9 +1110,9 @@ def _deliver(endpoint: str, username: str, messages: list[str], send: bool, part
     return result
 
 
-def resolve_username(endpoint: str, username: str) -> dict:
-    return _deliver(endpoint, username, [], send=False)
+def resolve_username(endpoint: str, lead: dict | str) -> dict:
+    return _deliver(endpoint, lead, [], send=False)
 
 
-def send_opener(endpoint: str, username: str, messages: list[str], parts: list[dict] | None = None) -> None:
-    _deliver(endpoint, username, messages, send=True, parts=parts)
+def send_opener(endpoint: str, lead: dict | str, messages: list[str], parts: list[dict] | None = None) -> None:
+    _deliver(endpoint, lead, messages, send=True, parts=parts)

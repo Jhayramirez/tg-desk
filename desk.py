@@ -387,7 +387,7 @@ def work_once() -> None:
                 lead = (body or {}).get("lead")
                 if code != 200 or not lead:
                     break
-                target = lead["username"]
+                target = lead
                 lead_id = lead["id"]
             else:
                 lead = next_hardcoded_lead(leads)
@@ -397,13 +397,19 @@ def work_once() -> None:
                 lead["status"] = "processing"
                 lead["claimed_by"] = account
                 save_leads(leads)
-                target = lead["username"]
+                target = lead
                 lead_id = None
 
             label = ("@" + row["username"]) if row.get("username") else (row.get("name") or account)
-            note(f"{label} working @{target}")
+            target_label = telegram.lead_label(target)
+            note(f"{label} working {target_label}")
 
-            opener_code, opener = snaps("/api/tg-desk/opener", {"account": account, "username": target})
+            opener_code, opener = snaps("/api/tg-desk/opener", {
+                "account": account,
+                "username": target.get("username") or "",
+                "name": target.get("name") or "",
+                "user_id": target.get("user_id") or "",
+            })
             if opener_code != 200 or not opener.get("ok"):
                 reason = (opener or {}).get("error") or "Opener failed."
                 finish_lead(leads, lead, lead_id, "failed", reason, "")
@@ -416,33 +422,33 @@ def work_once() -> None:
                 parts = telegram.prepare_parts(opener)
                 telegram.send_opener(row["endpoint"], target, opener.get("messages") or [], parts)
             except telegram.UserNotFound:
-                finish_lead(leads, lead, lead_id, "not_found", "Telegram found no exact @" + target + ".", "")
+                finish_lead(leads, lead, lead_id, "not_found", "Telegram found no exact match for " + target_label + ".", "")
                 mark_account(account, False, cooldown=False)
-                note(f"@{target} was not found.")
+                note(f"{target_label} was not found.")
                 misses += 1
                 continue
             except telegram.WorkerNotReady:
-                note(f"Telegram worker was not ready for @{target}. Keeping it processing and retrying.")
+                note(f"Telegram worker was not ready for {target_label}. Keeping it processing and retrying.")
                 return
             except telegram.PeerFlood:
                 pause_account(account, 3600)
-                note(f"PEER_FLOOD on {label}. Holding @{target} and pausing for 1 hour.")
+                note(f"PEER_FLOOD on {label}. Holding {target_label} and pausing for 1 hour.")
                 return
             except Exception as exc:
                 if "PEER_FLOOD" in str(exc).upper():
                     pause_account(account, 3600)
-                    note(f"PEER_FLOOD on {label}. Holding @{target} and pausing for 1 hour.")
+                    note(f"PEER_FLOOD on {label}. Holding {target_label} and pausing for 1 hour.")
                     return
                 finish_lead(leads, lead, lead_id, "failed", str(exc)[:180], "")
                 mark_account(account, False, cooldown=False)
-                note(f"Send failed for @{target}: {exc}")
+                note(f"Send failed for {target_label}: {exc}")
                 misses += 1
                 continue
 
             text = telegram.parts_text(parts)
             finish_lead(leads, lead, lead_id, "done", "Opener sent.", text)
             mark_account(account, True)
-            note(f"Sent opener to @{target}")
+            note(f"Sent opener to {target_label}")
             return
 
 
