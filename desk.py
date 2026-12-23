@@ -182,6 +182,28 @@ def settings() -> dict:
         return STATE["settings"]
 
 
+def apply_checkpoints(rows: list) -> None:
+    today = date.today().isoformat()
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        username = clean_username(row.get("username") or "")
+        if not username:
+            continue
+        day = str(row.get("adds_on") or "")[:10] or today
+        if day != today:
+            continue
+        cap = row.get("adds_cap")
+        next_at = row.get("next_add_unix") or 0
+        conf = settings()
+        ACCOUNT_LIMITS[username] = {
+            "day": today,
+            "adds": int(row.get("adds_today") or 0),
+            "cap": int(cap) if cap else random.randint(int(conf["daily_min"]), int(conf["daily_max"])),
+            "next_at": float(next_at) if next_at else 0,
+        }
+
+
 def allow_account(username: str) -> str:
     today = date.today().isoformat()
     limits = ACCOUNT_LIMITS.get(username)
@@ -250,7 +272,7 @@ def report_accounts(found: list[dict], browser_manager_ok: bool = True, open_bro
         if not key:
             continue
         limits = ACCOUNT_LIMITS.get(username or user_id or key) or {}
-        report.append({
+        item = {
             "username": username,
             "name": row.get("name") or "",
             "phone": phone,
@@ -262,10 +284,12 @@ def report_accounts(found: list[dict], browser_manager_ok: bool = True, open_bro
             "vps": current_vps(),
             "status": row.get("status"),
             "detail": row.get("detail"),
-            "adds_today": limits.get("adds") or 0,
-            "adds_cap": limits.get("cap"),
-            "next_add_at": int(limits["next_at"]) if limits.get("next_at") else None,
-        })
+        }
+        if limits:
+            item["adds_today"] = int(limits.get("adds") or 0)
+            item["adds_cap"] = limits.get("cap")
+            item["next_add_at"] = int(limits["next_at"]) if limits.get("next_at") else None
+        report.append(item)
     payload = {
         "desk_id": desk_id(),
         "vps": current_vps(),
@@ -274,6 +298,8 @@ def report_accounts(found: list[dict], browser_manager_ok: bool = True, open_bro
         "accounts": report,
     }
     code, body = snaps("/api/tg-desk/accounts", payload)
+    if code == 200:
+        apply_checkpoints(body.get("checkpoints") or [])
     reason = ""
     if code != 200:
         reason = str(body.get("reason") or body.get("message") or body.get("title") or "")[:120]

@@ -30,7 +30,7 @@ python3 -m playwright install chromium
 python3 desk.py
 ```
 
-The desk pulls Capital AI model, preset, daily add range, and intervals from the 21snaps settings page.
+The desk pulls Capital AI model, preset, daily add range, and intervals from the 21snaps settings page. After a restart, the desk also reloads each account's adds-today count, daily cap, and cooldown from 21snaps.
 
 Start pulls the next waiting username from 21snaps, looks that `@username` up inside the already open Telegram, and sends the opener text and any Capital photo without searching or switching the chat on screen. The username is then marked done. If Telegram has no exact match, the username is marked not found.
 
