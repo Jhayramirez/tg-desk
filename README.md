@@ -32,6 +32,6 @@ python3 desk.py
 
 The desk pulls Capital AI model, preset, daily add range, and intervals from the 21snaps settings page.
 
-Start pulls the next waiting username from 21snaps, looks that `@username` up inside the already open Telegram, and sends the opener without searching or switching the chat on screen. The username is then marked done. If Telegram has no exact match, the username is marked not found.
+Start pulls the next waiting username from 21snaps, looks that `@username` up inside the already open Telegram, and sends the opener text and any Capital photo without searching or switching the chat on screen. The username is then marked done. If Telegram has no exact match, the username is marked not found.
 
 Each open AdsPower or Linken window is a separate browser. The desk finds those windows and attaches to each one. The browsers do not connect to the desk on their own. The desk still reports each logged-in account's Telegram id to 21snaps. The person being messaged is found from the username, so 21snaps does not need to store that person's Telegram id.

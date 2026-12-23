@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import time
 import urllib.request
-from urllib.parse import urlparse
+from urllib.parse import quote, unquote, urlparse, urlunparse
 
 from playwright.sync_api import sync_playwright
 from websocket import create_connection
@@ -391,7 +392,7 @@ class WorkerNotReady(RuntimeError):
 # Web K keeps its managers on the page. Resolve the username and send there,
 # without opening Search or switching the visible chat.
 K_SEND_JS = r"""
-async ({ username, messages, send }) => {
+async ({ username, messages, parts, send }) => {
   const managers = window.rootScope && window.rootScope.managers;
   if (!managers || !managers.appUsersManager || !managers.appMessagesManager) {
     return { ok: false, error: 'Telegram Web K is not ready.' };
@@ -427,8 +428,24 @@ async ({ username, messages, send }) => {
   if (peerId == null || peerId === '') return { ok: false, notFound: true, error: 'No exact @' + clean };
   if (!send) return { ok: true, chatId: String(peerId), kind };
 
-  for (const text of messages || []) {
-    await managers.appMessagesManager.sendText({ peerId, text: String(text || '') });
+  const bytesOf = (data) => {
+    const raw = atob(String(data || ''));
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    return bytes;
+  };
+  const sendParts = Array.isArray(parts) && parts.length
+    ? parts
+    : (messages || []).map((text) => ({ type: 'text', text: String(text || '') }));
+  for (const part of sendParts) {
+    if (!part || part.type === 'text') {
+      await managers.appMessagesManager.sendText({ peerId, text: String((part && part.text) || '') });
+    } else {
+      if (!managers.appMessagesManager.sendFile) return { ok: false, error: 'Telegram Web K cannot send media.' };
+      const mime = String(part.mime || 'application/octet-stream');
+      const file = new File([bytesOf(part.data)], String(part.filename || 'media'), { type: mime });
+      await managers.appMessagesManager.sendFile({ peerId, file, isMedia: true, caption: '' });
+    }
     await sleep(800);
   }
   return { ok: true, chatId: String(peerId), kind };
@@ -469,14 +486,14 @@ async () => {
 # Web A keeps the logged-in API inside a GramJS worker. Call that worker
 # directly so the open chat on screen does not change.
 A_WORKER_JS = r"""
-async ({ username, messages, send }) => {
+async ({ username, messages, parts, send }) => {
   const call = (name, args) => new Promise((resolve, reject) => {
     const messageId = 'desk-' + Date.now().toString(16) + '-' + Math.random().toString(16).slice(2);
     const orig = self.postMessage;
     const timer = setTimeout(() => {
       self.postMessage = orig;
       reject(new Error('Telegram worker timed out.'));
-    }, 20000);
+    }, 60000);
     self.postMessage = function(data, transfer) {
       try {
         const payloads = data && data.payloads || [];
@@ -532,18 +549,78 @@ async ({ username, messages, send }) => {
     return rows.some((msg) => msg && msg.isOutgoing && textOf(msg) === want);
   };
 
-  for (const text of messages || []) {
-    const want = String(text || '');
-    // Web A sendMessage finishes the server send and returns nothing.
-    await call('sendMessage', [{ chat, text: want }]);
-    let confirmed = false;
-    for (let i = 0; i < 8; i++) {
+  const rowsOf = (history) => Array.isArray(history) ? history : ((history && history.messages) || []);
+  const loadRows = async () => rowsOf(await call('fetchMessages', [{ chat, threadId: -1, offsetId: 0, addOffset: 0, limit: 12 }]));
+  const outgoingIds = (rows) => new Set(rows.filter((msg) => msg && msg.isOutgoing).map((msg) => msg.id));
+  const hasMedia = (msg) => {
+    const content = msg && msg.content;
+    return !!(content && (content.photo || content.video || content.audio || content.voice || content.document));
+  };
+  const bytesOf = (data) => {
+    const raw = atob(String(data || ''));
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    return bytes;
+  };
+  const imageQuick = async (blob) => {
+    try {
+      if (typeof createImageBitmap === 'function') {
+        const bmp = await createImageBitmap(blob);
+        const quick = { width: bmp.width, height: bmp.height };
+        if (bmp.close) bmp.close();
+        return quick;
+      }
+    } catch (e) {}
+    return { width: 1280, height: 720 };
+  };
+  const confirmNew = async (before, check) => {
+    for (let i = 0; i < 12; i++) {
       await new Promise((resolve) => setTimeout(resolve, 400));
       try {
-        if (await sentText(want)) { confirmed = true; break; }
+        const rows = await loadRows();
+        if (rows.some((msg) => msg && msg.isOutgoing && !before.has(msg.id) && check(msg))) return true;
       } catch (e) {}
     }
-    if (!confirmed) return { ok: false, error: 'Telegram did not confirm the message.' };
+    return false;
+  };
+
+  const sendParts = Array.isArray(parts) && parts.length
+    ? parts
+    : (messages || []).map((text) => ({ type: 'text', text: String(text || '') }));
+  for (const part of sendParts) {
+    const before = outgoingIds(await loadRows());
+    if (!part || part.type === 'text') {
+      const want = String((part && part.text) || '');
+      // Web A sendMessage finishes the server send and returns nothing.
+      await call('sendMessage', [{ chat, text: want }]);
+      let confirmed = false;
+      for (let i = 0; i < 8; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        try {
+          if (await sentText(want)) { confirmed = true; break; }
+        } catch (e) {}
+      }
+      if (!confirmed) return { ok: false, error: 'Telegram did not confirm the message.' };
+    } else {
+      const mime = String(part.mime || (part.type === 'video' ? 'video/mp4' : part.type === 'audio' ? 'audio/mpeg' : 'image/jpeg'));
+      const blob = new Blob([bytesOf(part.data)], { type: mime });
+      const blobUrl = URL.createObjectURL(blob);
+      const quick = part.type === 'image' ? await imageQuick(blob) : { width: 1280, height: 720, duration: 1 };
+      const attachment = {
+        filename: String(part.filename || (part.type === 'video' ? 'video.mp4' : part.type === 'audio' ? 'audio.mp3' : 'photo.jpg')),
+        blobUrl,
+        mimeType: mime,
+        size: blob.size,
+        quick,
+      };
+      if (part.type === 'audio') attachment.audio = { duration: 1 };
+      try {
+        await call('sendMessage', [{ chat, text: '', attachment }]);
+      } finally {
+        URL.revokeObjectURL(blobUrl);
+      }
+      if (!await confirmNew(before, hasMedia)) return { ok: false, error: 'Telegram did not confirm the media.' };
+    }
   }
   return { ok: true, chatId: String(chat.id), kind: chat.type || 'chatTypePrivate' };
 }
@@ -638,7 +715,7 @@ def _browser_ws_url(endpoint: str) -> str:
 
 class _Cdp:
     def __init__(self, url: str):
-        self.ws = create_connection(url, timeout=15)
+        self.ws = create_connection(url, timeout=90)
         self.next_id = 0
 
     def call(self, method: str, params: dict | None = None, session_id: str | None = None, timeout: float = 15) -> dict:
@@ -718,7 +795,7 @@ def _deliver_web_a(endpoint: str, payload: dict) -> dict:
             "expression": "(" + A_WORKER_JS + ")(" + json.dumps(payload) + ")",
             "awaitPromise": True,
             "returnByValue": True,
-        }, session_id=session_id, timeout=45)
+        }, session_id=session_id, timeout=120)
         value = _cdp_value(result)
         return value if isinstance(value, dict) else {}
     finally:
@@ -726,7 +803,7 @@ def _deliver_web_a(endpoint: str, payload: dict) -> dict:
 
 
 def _worker_evaluate(debugger_url: str, payload: dict) -> dict:
-    ws = create_connection(debugger_url, timeout=30)
+    ws = create_connection(debugger_url, timeout=90)
     try:
         expression = "(" + A_WORKER_JS + ")(" + json.dumps(payload) + ")"
         ws.send(json.dumps({
@@ -738,7 +815,7 @@ def _worker_evaluate(debugger_url: str, payload: dict) -> dict:
                 "returnByValue": True,
             },
         }))
-        deadline = time.time() + 30
+        deadline = time.time() + 120
         while time.time() < deadline:
             raw = json.loads(ws.recv())
             if raw.get("id") != 1:
@@ -767,11 +844,88 @@ def _is_web_k(page) -> bool:
         return False
 
 
-def _deliver(endpoint: str, username: str, messages: list[str], send: bool) -> dict:
+def _encoded_url(url: str) -> str:
+    parsed = urlparse(str(url or "").strip())
+    path = quote(parsed.path, safe="/")
+    return urlunparse((parsed.scheme, parsed.netloc, path, parsed.params, parsed.query, parsed.fragment))
+
+
+def prepare_parts(opener: dict) -> list[dict]:
+    raw_parts = opener.get("parts") if isinstance(opener, dict) else None
+    if not isinstance(raw_parts, list) or not raw_parts:
+        raw_parts = [{"type": "text", "content": text} for text in (opener.get("messages") or [])]
+    prepared = []
+    for part in raw_parts:
+        if not isinstance(part, dict):
+            continue
+        kind = str(part.get("type") or "")
+        content = str(part.get("content") or part.get("text") or "").strip()
+        if kind == "text" and content:
+            prepared.append({"type": "text", "text": content})
+        elif kind in {"image", "video", "audio"} and content:
+            prepared.append(_download_media(kind, content))
+    if not prepared:
+        raise RuntimeError("Opener had nothing to send.")
+    return prepared
+
+
+def parts_text(parts: list[dict]) -> str:
+    lines = []
+    for part in parts or []:
+        kind = str((part or {}).get("type") or "")
+        if kind == "text":
+            lines.append(str(part.get("text") or ""))
+        elif kind == "image":
+            lines.append("[photo]")
+        elif kind == "video":
+            lines.append("[video]")
+        elif kind == "audio":
+            lines.append("[audio]")
+    return "\n".join(line for line in lines if line)
+
+
+def _download_media(kind: str, url: str) -> dict:
+    encoded = _encoded_url(url)
+    req = urllib.request.Request(
+        encoded,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/140.0.0.0 Safari/537.36"
+            )
+        },
+    )
+    with urllib.request.urlopen(req, timeout=40) as resp:
+        data = resp.read()
+        mime = str(resp.headers.get("Content-Type") or "").split(";")[0].strip()
+    if not data:
+        raise RuntimeError("Capital media download was empty.")
+    if len(data) > 20_000_000:
+        raise RuntimeError("Capital media is too large to send.")
+    if not mime or mime == "application/octet-stream":
+        mime = {"image": "image/jpeg", "video": "video/mp4", "audio": "audio/mpeg"}[kind]
+    name = unquote(urlparse(encoded).path.rsplit("/", 1)[-1] or "")
+    if not name or "." not in name:
+        name = {"image": "photo.jpg", "video": "video.mp4", "audio": "audio.mp3"}[kind]
+    return {
+        "type": kind,
+        "mime": mime,
+        "filename": name,
+        "data": base64.b64encode(data).decode("ascii"),
+    }
+
+
+def _deliver(endpoint: str, username: str, messages: list[str], send: bool, parts: list[dict] | None = None) -> dict:
     clean = str(username or "").strip().lstrip("@")
     if not clean:
         raise UserNotFound("Username is empty.")
-    payload = {"username": clean, "messages": list(messages or []), "send": bool(send)}
+    payload = {
+        "username": clean,
+        "messages": list(messages or []),
+        "parts": list(parts or []),
+        "send": bool(send),
+    }
     with sync_playwright() as play:
         browser = play.chromium.connect_over_cdp(endpoint)
         page = _telegram_page(browser)
@@ -807,5 +961,5 @@ def resolve_username(endpoint: str, username: str) -> dict:
     return _deliver(endpoint, username, [], send=False)
 
 
-def send_opener(endpoint: str, username: str, messages: list[str]) -> None:
-    _deliver(endpoint, username, messages, send=True)
+def send_opener(endpoint: str, username: str, messages: list[str], parts: list[dict] | None = None) -> None:
+    _deliver(endpoint, username, messages, send=True, parts=parts)

@@ -329,7 +329,8 @@ def work_once() -> None:
             return
 
         try:
-            telegram.send_opener(row["endpoint"], target, opener["messages"])
+            parts = telegram.prepare_parts(opener)
+            telegram.send_opener(row["endpoint"], target, opener.get("messages") or [], parts)
         except telegram.UserNotFound:
             finish_lead(leads, lead, lead_id, "not_found", "Telegram found no exact @" + target + ".", "")
             mark_account(row["username"], False)
@@ -344,7 +345,7 @@ def work_once() -> None:
             note(f"Send failed for @{target}: {exc}")
             return
 
-        text = "\n".join(opener["messages"])
+        text = telegram.parts_text(parts)
         finish_lead(leads, lead, lead_id, "done", "Opener sent.", text)
         mark_account(row["username"], True)
         note(f"Sent opener to @{target}")
