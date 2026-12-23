@@ -487,6 +487,24 @@ async () => {
 # directly so the open chat on screen does not change.
 A_WORKER_JS = r"""
 async ({ username, messages, parts, send }) => {
+  let watchChatId = '';
+  let sendError = '';
+  const nativePost = self.postMessage.bind(self);
+  const collectSendFailure = (data) => {
+    const payloads = data && data.payloads || [];
+    for (const payload of payloads) {
+      if (!payload || payload.type !== 'updates' || !Array.isArray(payload.updates)) continue;
+      for (const update of payload.updates) {
+        if (!update || update['@type'] !== 'updateMessageSendFailed') continue;
+        if (watchChatId && String(update.chatId) !== String(watchChatId)) continue;
+        sendError = String(update.error || 'Telegram rejected the message.');
+      }
+    }
+  };
+  self.postMessage = function(data, transfer) {
+    try { collectSendFailure(data); } catch (e) {}
+    return nativePost(data, transfer);
+  };
   const call = (name, args, withCallback) => new Promise((resolve, reject) => {
     const messageId = 'desk-' + Date.now().toString(16) + '-' + Math.random().toString(16).slice(2);
     const orig = self.postMessage;
@@ -496,6 +514,7 @@ async ({ username, messages, parts, send }) => {
     }, 60000);
     self.postMessage = function(data, transfer) {
       try {
+        collectSendFailure(data);
         const payloads = data && data.payloads || [];
         for (const payload of payloads) {
           if (!payload || payload.messageId !== messageId || payload.type !== 'methodResponse') continue;
@@ -522,20 +541,47 @@ async ({ username, messages, parts, send }) => {
     self.onmessage({ data: { payloads: [{ type: 'callMethod', messageId, name, args, withCallback: !!withCallback }] } });
   });
 
+  try {
   const clean = String(username || '').replace(/^@/, '');
   const missing = (text) => /USERNAME_NOT_OCCUPIED|USERNAME_INVALID|USERNAME_NOT_FOUND/i.test(text);
+  const lookup = async () => {
+    let last = '';
+    for (let i = 0; i < 3; i++) {
+      try {
+        return await call('getChatByUsername', [clean]);
+      } catch (err) {
+        last = String(err && err.message || err || '');
+        if (missing(last)) throw err;
+        await new Promise((resolve) => setTimeout(resolve, 400));
+      }
+    }
+    throw new Error(last || 'Username lookup failed.');
+  };
   let resolved;
   try {
-    resolved = await call('getChatByUsername', [clean]);
+    resolved = await lookup();
   } catch (err) {
     const text = String(err && err.message || err || '');
     if (missing(text)) return { ok: false, notFound: true, error: text };
     return { ok: false, error: text || 'Username lookup failed.' };
   }
-  const chat = resolved && resolved.chat;
+  let chat = resolved && resolved.chat;
   if (!chat || chat.id == null) return { ok: false, notFound: true, error: 'No exact @' + clean };
   if (chat.type && chat.type !== 'chatTypePrivate') return { ok: false, error: '@' + clean + ' is not a user.' };
+  try {
+    const full = await call('fetchFullUser', [{ id: String(chat.id), accessHash: chat.accessHash }]);
+    if (full && full.fullInfo && full.fullInfo.isContactRequirePremium) {
+      return { ok: false, error: 'This user only accepts messages from Premium accounts.' };
+    }
+    const again = await lookup();
+    if (again && again.chat && again.chat.id != null) {
+      resolved = again;
+      chat = again.chat;
+    }
+  } catch (e) {}
+  if (!chat.accessHash) return { ok: false, error: 'Telegram found @' + clean + ' but the chat is incomplete.' };
   if (!send) return { ok: true, chatId: String(chat.id), kind: chat.type || 'chatTypePrivate' };
+  watchChatId = String(chat.id);
 
   const textOf = (msg) => {
     const content = msg && msg.content;
@@ -543,11 +589,7 @@ async ({ username, messages, parts, send }) => {
     if (typeof text === 'string') return text;
     return text && text.text ? String(text.text) : '';
   };
-  const sentText = async (want) => {
-    const history = await call('fetchMessages', [{ chat, threadId: -1, offsetId: 0, addOffset: 0, limit: 8 }]);
-    const rows = Array.isArray(history) ? history : ((history && history.messages) || []);
-    return rows.some((msg) => msg && msg.isOutgoing && textOf(msg) === want);
-  };
+  const sameText = (left, right) => String(left || '').replace(/\s+/g, ' ').trim() === String(right || '').replace(/\s+/g, ' ').trim();
 
   const rowsOf = (history) => Array.isArray(history) ? history : ((history && history.messages) || []);
   const loadRows = async () => rowsOf(await call('fetchMessages', [{ chat, threadId: -1, offsetId: 0, addOffset: 0, limit: 12 }]));
@@ -579,6 +621,7 @@ async ({ username, messages, parts, send }) => {
   };
   const confirmNew = async (before, check) => {
     for (let i = 0; i < 20; i++) {
+      if (sendError) return false;
       await new Promise((resolve) => setTimeout(resolve, 500));
       try {
         const rows = await loadRows();
@@ -587,24 +630,25 @@ async ({ username, messages, parts, send }) => {
     }
     return false;
   };
+  const failSend = (fallback) => ({ ok: false, error: sendError || fallback });
 
   const sendParts = Array.isArray(parts) && parts.length
     ? parts
     : (messages || []).map((text) => ({ type: 'text', text: String(text || '') }));
   for (const part of sendParts) {
-    const before = outgoingIds(await loadRows());
+    sendError = '';
+    let before = new Set();
+    try { before = outgoingIds(await loadRows()); } catch (e) {}
     if (!part || part.type === 'text') {
       const want = String((part && part.text) || '');
       // Web A sendMessage finishes the server send and returns nothing.
+      // A rejected send is reported as updateMessageSendFailed, not as a thrown call.
       await call('sendMessage', [{ chat, text: want }]);
-      let confirmed = false;
-      for (let i = 0; i < 8; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 400));
-        try {
-          if (await sentText(want)) { confirmed = true; break; }
-        } catch (e) {}
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      if (sendError) return failSend(sendError);
+      if (!await confirmNew(before, (msg) => sameText(textOf(msg), want))) {
+        return failSend('Telegram did not confirm the message.');
       }
-      if (!confirmed) return { ok: false, error: 'Telegram did not confirm the message.' };
     } else {
       const mime = String(part.mime || (part.type === 'video' ? 'video/mp4' : part.type === 'audio' ? 'audio/mpeg' : 'image/jpeg'));
       const blob = new Blob([bytesOf(part.data)], { type: mime });
@@ -620,13 +664,18 @@ async ({ username, messages, parts, send }) => {
       if (part.type === 'audio') attachment.audio = { duration: 1 };
       try {
         await call('sendMessage', [{ chat, text: '', attachment }], true);
-        if (!await confirmNew(before, finishedMedia)) return { ok: false, error: 'Telegram did not finish uploading the media.' };
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        if (sendError) return failSend(sendError);
+        if (!await confirmNew(before, finishedMedia)) return failSend('Telegram did not finish uploading the media.');
       } finally {
         URL.revokeObjectURL(blobUrl);
       }
     }
   }
   return { ok: true, chatId: String(chat.id), kind: chat.type || 'chatTypePrivate' };
+  } finally {
+    self.postMessage = nativePost;
+  }
 }
 """
 

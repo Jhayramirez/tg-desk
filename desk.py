@@ -223,7 +223,7 @@ def allow_account(username: str) -> str:
     return ""
 
 
-def mark_account(username: str, counted: bool) -> None:
+def mark_account(username: str, counted: bool, cooldown: bool = True) -> None:
     conf = settings()
     limits = ACCOUNT_LIMITS.setdefault(username, {
         "day": date.today().isoformat(),
@@ -233,7 +233,10 @@ def mark_account(username: str, counted: bool) -> None:
     })
     if counted:
         limits["adds"] += 1
-    limits["next_at"] = time.time() + random.randint(int(conf["interval_min"]), int(conf["interval_max"]))
+    if cooldown:
+        limits["next_at"] = time.time() + random.randint(int(conf["interval_min"]), int(conf["interval_max"]))
+    else:
+        limits["next_at"] = 0
 
 
 def scan() -> list[dict]:
@@ -326,56 +329,61 @@ def work_once() -> None:
         if row.get("status") != "ok" or not row.get("username"):
             continue
 
-        if STATE["lead_source"] == "snaps":
-            code, body = snaps("/api/tg-desk/claim", {"account": row["username"]})
-            lead = (body or {}).get("lead")
-            if code != 200 or not lead:
+        misses = 0
+        while misses < 12:
+            if STATE["lead_source"] == "snaps":
+                code, body = snaps("/api/tg-desk/claim", {"account": row["username"]})
+                lead = (body or {}).get("lead")
+                if code != 200 or not lead:
+                    break
+                target = lead["username"]
+                lead_id = lead["id"]
+            else:
+                lead = next_hardcoded_lead(leads)
+                if not lead:
+                    note("No hardcoded usernames waiting.")
+                    return
+                lead["status"] = "processing"
+                lead["claimed_by"] = row["username"]
+                save_leads(leads)
+                target = lead["username"]
+                lead_id = None
+
+            note(f"@{row['username']} working @{target}")
+
+            opener_code, opener = snaps("/api/tg-desk/opener", {"account": row["username"], "username": target})
+            if opener_code != 200 or not opener.get("ok"):
+                reason = (opener or {}).get("error") or "Opener failed."
+                finish_lead(leads, lead, lead_id, "failed", reason, "")
+                mark_account(row["username"], False, cooldown=False)
+                note(reason)
+                misses += 1
                 continue
-            target = lead["username"]
-            lead_id = lead["id"]
-        else:
-            lead = next_hardcoded_lead(leads)
-            if not lead:
-                note("No hardcoded usernames waiting.")
+
+            try:
+                parts = telegram.prepare_parts(opener)
+                telegram.send_opener(row["endpoint"], target, opener.get("messages") or [], parts)
+            except telegram.UserNotFound:
+                finish_lead(leads, lead, lead_id, "not_found", "Telegram found no exact @" + target + ".", "")
+                mark_account(row["username"], False, cooldown=False)
+                note(f"@{target} was not found.")
+                misses += 1
+                continue
+            except telegram.WorkerNotReady:
+                note(f"Telegram worker was not ready for @{target}. Keeping it processing and retrying.")
                 return
-            lead["status"] = "processing"
-            lead["claimed_by"] = row["username"]
-            save_leads(leads)
-            target = lead["username"]
-            lead_id = None
+            except Exception as exc:
+                finish_lead(leads, lead, lead_id, "failed", str(exc)[:180], "")
+                mark_account(row["username"], False, cooldown=False)
+                note(f"Send failed for @{target}: {exc}")
+                misses += 1
+                continue
 
-        note(f"@{row['username']} working @{target}")
-
-        opener_code, opener = snaps("/api/tg-desk/opener", {"account": row["username"], "username": target})
-        if opener_code != 200 or not opener.get("ok"):
-            reason = (opener or {}).get("error") or "Opener failed."
-            finish_lead(leads, lead, lead_id, "failed", reason, "")
-            mark_account(row["username"], False)
-            note(reason)
+            text = telegram.parts_text(parts)
+            finish_lead(leads, lead, lead_id, "done", "Opener sent.", text)
+            mark_account(row["username"], True)
+            note(f"Sent opener to @{target}")
             return
-
-        try:
-            parts = telegram.prepare_parts(opener)
-            telegram.send_opener(row["endpoint"], target, opener.get("messages") or [], parts)
-        except telegram.UserNotFound:
-            finish_lead(leads, lead, lead_id, "not_found", "Telegram found no exact @" + target + ".", "")
-            mark_account(row["username"], False)
-            note(f"@{target} was not found.")
-            return
-        except telegram.WorkerNotReady:
-            note(f"Telegram worker was not ready for @{target}. Keeping it processing and retrying.")
-            return
-        except Exception as exc:
-            finish_lead(leads, lead, lead_id, "failed", str(exc)[:180], "")
-            mark_account(row["username"], False)
-            note(f"Send failed for @{target}: {exc}")
-            return
-
-        text = telegram.parts_text(parts)
-        finish_lead(leads, lead, lead_id, "done", "Opener sent.", text)
-        mark_account(row["username"], True)
-        note(f"Sent opener to @{target}")
-        return
 
 
 def finish_lead(leads: list[dict], lead: dict, lead_id, status: str, note_text: str, opener: str) -> None:
