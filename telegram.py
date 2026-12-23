@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import time
+
 from playwright.sync_api import sync_playwright
+
+PROFILE_CACHE: dict[str, tuple[float, dict]] = {}
+PROFILE_CACHE_SECONDS = 90
 
 READ_JS = """
 async () => {
@@ -120,6 +125,51 @@ async () => {
 """
 
 
+SETTINGS_JS = """
+() => {
+  const left = document.querySelector('#column-left') || document.body;
+  const text = left.innerText || '';
+  const rows = Array.from(left.querySelectorAll('.row, .rp, .ListItem'));
+  let phone = '';
+  let username = '';
+  let bio = '';
+  for (const row of rows) {
+    const title = ((row.querySelector('.row-title, .peer-title, .title') || row).innerText || '').trim();
+    const subtitle = ((row.querySelector('.row-subtitle, .subtitle') || {}).innerText || '').trim().toLowerCase();
+    if (!phone && (subtitle === 'phone' || subtitle.includes('phone'))) phone = title;
+    if (!username && (subtitle === 'username' || subtitle.includes('username'))) username = title.replace(/^@/, '');
+    if (!bio && (subtitle === 'bio' || subtitle.includes('bio'))) bio = title;
+  }
+  if (!phone) {
+    const match = text.match(/\\+\\d[\\d\\s()-]{8,}\\d/);
+    if (match) phone = match[0];
+  }
+  if (!username) {
+    const match = text.match(/@([A-Za-z0-9_]{4,32})/);
+    if (match) username = match[1];
+  }
+  const nameEl = left.querySelector('.profile-name, .profile-content .peer-title, .sidebar-header .peer-title, .profile-content .name');
+  const name = ((nameEl && nameEl.innerText) || '').trim().split('\\n')[0];
+  const avatar = left.querySelector('.profile-avatars img, .avatar-edit img, .profile-content img, img.avatar-photo, .avatar-photo');
+  let photo = '';
+  if (avatar && avatar.src) {
+    try {
+      const canvas = document.createElement('canvas');
+      const size = 160;
+      canvas.width = size;
+      canvas.height = size;
+      canvas.getContext('2d').drawImage(avatar, 0, 0, size, size);
+      photo = canvas.toDataURL('image/jpeg', 0.86);
+    } catch (e) {
+      photo = avatar.src.startsWith('data:') ? avatar.src : '';
+    }
+  }
+  const open = /settings/i.test(text) && (!!phone || !!username || /username/i.test(text));
+  return { open, name, phone, username, bio, photo };
+}
+"""
+
+
 def _telegram_page(browser):
     for context in browser.contexts:
         for page in context.pages:
@@ -128,7 +178,86 @@ def _telegram_page(browser):
     return None
 
 
+def _settings_snapshot(page) -> dict:
+    try:
+        return page.evaluate(SETTINGS_JS) or {}
+    except Exception:
+        return {}
+
+
+def _open_settings(page) -> bool:
+    snap = _settings_snapshot(page)
+    if snap.get("open"):
+        return True
+
+    for selector in [".btn-menu-toggle", "button.btn-menu-toggle", "#column-left .btn-menu-toggle"]:
+        button = page.locator(selector).first
+        try:
+            if button.count():
+                button.click(timeout=2500)
+                page.wait_for_timeout(450)
+                break
+        except Exception:
+            continue
+
+    clicked = False
+    for label in ["Settings", "settings"]:
+        item = page.get_by_text(label, exact=True).first
+        try:
+            if item.count():
+                item.click(timeout=2500)
+                clicked = True
+                break
+        except Exception:
+            continue
+
+    if not clicked:
+        try:
+            page.evaluate("() => { location.hash = '#/settings'; }")
+        except Exception:
+            return False
+
+    page.wait_for_timeout(900)
+    return bool(_settings_snapshot(page).get("open"))
+
+
+def _close_settings(page) -> None:
+    for selector in [
+        "#column-left .sidebar-header .btn-icon",
+        "#column-left .sidebar-close-button",
+        "#column-left button.tgico-left",
+        "#column-left .btn-icon.tgico-left",
+    ]:
+        button = page.locator(selector).first
+        try:
+            if button.count():
+                button.click(timeout=1500)
+                page.wait_for_timeout(250)
+                return
+        except Exception:
+            continue
+
+
+def _merge_profile(base: dict, extra: dict) -> dict:
+    merged = dict(base)
+    for key in ["name", "phone", "username", "bio", "photo", "user_id"]:
+        value = extra.get(key)
+        if value:
+            merged[key] = value
+    if merged.get("username") or merged.get("phone") or merged.get("user_id"):
+        if merged.get("status") in {"unknown", ""}:
+            merged["status"] = "ok"
+            merged["detail"] = ""
+    return merged
+
+
 def inspect(endpoint: str) -> dict:
+    cached = PROFILE_CACHE.get(endpoint)
+    if cached and time.time() - cached[0] < PROFILE_CACHE_SECONDS:
+        profile = cached[1]
+        if profile.get("username") and profile.get("phone") and profile.get("name"):
+            return dict(profile)
+
     with sync_playwright() as play:
         browser = play.chromium.connect_over_cdp(endpoint)
         page = _telegram_page(browser)
@@ -139,11 +268,26 @@ def inspect(endpoint: str) -> dict:
                 "phone": "",
                 "user_id": "",
                 "photo": "",
+                "bio": "",
                 "status": "no_telegram",
                 "detail": "No Telegram tab in this browser.",
                 "url": "",
             }
-        return page.evaluate(READ_JS)
+
+        data = page.evaluate(READ_JS)
+        data["bio"] = data.get("bio") or ""
+        opened = False
+        snap = _settings_snapshot(page)
+        if not snap.get("open"):
+            opened = _open_settings(page)
+            snap = _settings_snapshot(page)
+        if snap.get("open"):
+            data = _merge_profile(data, snap)
+        if opened:
+            _close_settings(page)
+
+        PROFILE_CACHE[endpoint] = (time.time(), dict(data))
+        return data
 
 
 def send_opener(endpoint: str, username: str, messages: list[str]) -> None:

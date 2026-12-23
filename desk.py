@@ -196,6 +196,7 @@ def _scan() -> list[dict]:
             "phone": phone,
             "user_id": user_id,
             "photo": row.get("photo") or "",
+            "bio": row.get("bio") or "",
             "browser": row.get("browser"),
             "profile": row.get("profile"),
             "status": row.get("status"),

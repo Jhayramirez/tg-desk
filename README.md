@@ -2,7 +2,7 @@
 
 Local app for Telegram Web windows that are already open in AdsPower or Linken Sphere.
 
-It reads each logged-in account, then reports the photo, number, username, and status to the 21snaps dashboard.
+It attaches to each open Telegram window, opens Settings, reads the photo, name, number, username, and bio, then reports that profile to the 21snaps dashboard.
 
 Dashboard: https://21snaps.laravel.cloud/tg-desk
 

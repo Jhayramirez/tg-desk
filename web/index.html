@@ -30,7 +30,7 @@
     </p>
     <p id="mode"></p>
     <table>
-        <thead><tr><th>Browser</th><th>Profile</th><th>Telegram</th><th>Status</th></tr></thead>
+        <thead><tr><th>Browser</th><th>Profile</th><th>Telegram</th><th>Name</th><th>Phone</th><th>Status</th></tr></thead>
         <tbody id="rows"></tbody>
     </table>
     <h2>Hardcoded usernames</h2>
@@ -54,8 +54,10 @@ async function refresh() {
         <td>${row.browser || ''}</td>
         <td>${row.profile || ''}</td>
         <td>${row.username ? '@' + row.username : '—'}</td>
+        <td>${row.name || '—'}</td>
+        <td>${row.phone ? '+' + String(row.phone).replace(/^\+/, '') : '—'}</td>
         <td class="${row.status === 'ok' ? 'ok' : 'bad'}">${row.status || ''}${row.detail ? ' · ' + row.detail : ''}</td>
-    </tr>`).join('') || '<tr><td colspan="4">No open AdsPower or Linken browser answered.</td></tr>';
+    </tr>`).join('') || '<tr><td colspan="6">No open AdsPower or Linken browser answered.</td></tr>';
     document.getElementById('leads').innerHTML = (state.leads || []).map(row => `<tr>
         <td>@${row.username || ''}</td>
         <td class="${row.status === 'done' ? 'ok' : (row.status === 'failed' ? 'bad' : 'wait')}">${row.status || ''}</td>
