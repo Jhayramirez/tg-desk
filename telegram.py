@@ -487,7 +487,7 @@ async () => {
 # directly so the open chat on screen does not change.
 A_WORKER_JS = r"""
 async ({ username, messages, parts, send }) => {
-  const call = (name, args) => new Promise((resolve, reject) => {
+  const call = (name, args, withCallback) => new Promise((resolve, reject) => {
     const messageId = 'desk-' + Date.now().toString(16) + '-' + Math.random().toString(16).slice(2);
     const orig = self.postMessage;
     const timer = setTimeout(() => {
@@ -519,7 +519,7 @@ async ({ username, messages, parts, send }) => {
       reject(new Error('Telegram worker is not ready.'));
       return;
     }
-    self.onmessage({ data: { payloads: [{ type: 'callMethod', messageId, name, args }] } });
+    self.onmessage({ data: { payloads: [{ type: 'callMethod', messageId, name, args, withCallback: !!withCallback }] } });
   });
 
   const clean = String(username || '').replace(/^@/, '');
@@ -615,7 +615,7 @@ async ({ username, messages, parts, send }) => {
       };
       if (part.type === 'audio') attachment.audio = { duration: 1 };
       try {
-        await call('sendMessage', [{ chat, text: '', attachment }]);
+        await call('sendMessage', [{ chat, text: '', attachment }], true);
       } finally {
         URL.revokeObjectURL(blobUrl);
       }
