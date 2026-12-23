@@ -13,7 +13,7 @@ def _get(url: str, timeout: float = 4):
         return json.loads(resp.read().decode() or "null")
 
 
-def adspower(base: str) -> list[dict]:
+def adspower(base: str) -> tuple[list[dict], bool]:
     bases = []
     for candidate in [base, "http://local.adspower.net:50325", "http://127.0.0.1:50325"]:
         candidate = (candidate or "").rstrip("/")
@@ -28,7 +28,7 @@ def adspower(base: str) -> list[dict]:
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
             continue
     if body is None:
-        return []
+        return [], False
 
     rows = []
     for item in (body or {}).get("data", {}).get("list", []) or []:
@@ -40,14 +40,14 @@ def adspower(base: str) -> list[dict]:
             "profile": str(item.get("user_id") or item.get("name") or "profile"),
             "endpoint": ws,
         })
-    return rows
+    return rows, True
 
 
-def linken(port: int) -> list[dict]:
+def linken(port: int) -> tuple[list[dict], bool]:
     try:
         sessions = _get(f"http://127.0.0.1:{int(port)}/sessions")
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError):
-        return []
+        return [], False
 
     rows = []
     for item in sessions if isinstance(sessions, list) else []:
@@ -64,8 +64,15 @@ def linken(port: int) -> list[dict]:
             "profile": str(item.get("name") or item.get("uuid") or "session"),
             "endpoint": f"http://127.0.0.1:{int(debug)}",
         })
-    return rows
+    return rows, True
+
+
+def discover(config: dict) -> tuple[list[dict], bool]:
+    ads_rows, ads_ok = adspower(config.get("adspower") or "http://local.adspower.net:50325")
+    linken_rows, linken_ok = linken(config.get("linken_port") or 40080)
+    return ads_rows + linken_rows, bool(ads_ok or linken_ok)
 
 
 def open_browsers(config: dict) -> list[dict]:
-    return adspower(config.get("adspower") or "http://local.adspower.net:50325") + linken(config.get("linken_port") or 40080)
+    rows, _ = discover(config)
+    return rows

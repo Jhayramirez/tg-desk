@@ -12,8 +12,14 @@ PROFILE_CACHE_SECONDS = 90
 READ_JS = r"""
 async () => {
   const text = (document.body && document.body.innerText || '').toLowerCase();
-  const frozen = text.includes('account is frozen') || text.includes('your account was frozen') || text.includes('frozen account');
+  const frozen = text.includes('account is frozen') || text.includes('your account was frozen') || text.includes('frozen account') || text.includes('account has been frozen') || text.includes('freezed') || text.includes('account freeze');
   const banned = text.includes('phone number is banned') || text.includes('account is banned') || text.includes('this account is banned');
+  let screenLocked = false;
+  try {
+    const flag = localStorage.getItem('tt-is-screen-locked');
+    screenLocked = flag === '1' || flag === 'true';
+  } catch (e) {}
+  const locked = screenLocked || text.includes('account is locked') || text.includes('enter your passcode') || text.includes('enter passcode') || text.includes('session locked');
   const loggedOut = !!document.querySelector('input[type="tel"], .input-field-input') && (text.includes('log in') || text.includes('sign in') || text.includes('your phone'));
 
   const parse = (raw) => {
@@ -255,7 +261,7 @@ async () => {
   if (profile && (profile.id || profile.userId || profile.user_id)) userId = String(profile.id || profile.userId || profile.user_id);
 
   let photo = '';
-  const avatar = document.querySelector('.btn-menu-toggle img, .sidebar-header img.avatar-photo, .avatar-photo, #column-left .sidebar-header img, .chatlist-top img, .LeftMainHeader img, .Avatar img.avatar-media');
+  const avatar = document.querySelector('.btn-menu-toggle img, .sidebar-header img.avatar-photo, #column-left .sidebar-header img, .LeftMainHeader img');
   if (avatar && avatar.src) {
     try {
       const canvas = document.createElement('canvas');
@@ -306,6 +312,7 @@ async () => {
   let detail = '';
   if (banned) { status = 'banned'; detail = 'Telegram says this account is banned.'; }
   else if (frozen) { status = 'frozen'; detail = 'Telegram says this account is frozen.'; }
+  else if (locked) { status = 'locked'; detail = 'Telegram account or screen is locked.'; }
   else if (loggedOut) { status = 'logged_out'; detail = 'Telegram is on the login screen.'; }
   else if (!username && !phone && !userId && !name) { status = 'unknown'; detail = 'Telegram is open, but the account was not visible yet.'; }
 
@@ -333,12 +340,6 @@ def _telegram_page(browser):
 
 
 def inspect(endpoint: str) -> dict:
-    cached = PROFILE_CACHE.get(endpoint)
-    if cached and time.time() - cached[0] < PROFILE_CACHE_SECONDS:
-        profile = cached[1]
-        if profile.get("name") and (profile.get("phone") or profile.get("user_id")):
-            return dict(profile)
-
     with sync_playwright() as play:
         browser = play.chromium.connect_over_cdp(endpoint)
         page = _telegram_page(browser)
@@ -382,7 +383,8 @@ def send_opener(endpoint: str, username: str, messages: list[str]) -> None:
         if page is None:
             raise RuntimeError("No Telegram tab in this browser.")
 
-        page.goto(f"https://web.telegram.org/k/#@{username}", wait_until="domcontentloaded", timeout=30000)
+        base = "https://web.telegram.org/a/" if "/a/" in (page.url or "") else "https://web.telegram.org/k/"
+        page.goto(f"{base}#@{username}", wait_until="domcontentloaded", timeout=30000)
         page.wait_for_timeout(2500)
         body = (page.inner_text("body") or "").lower()
         if "no user" in body or "username not found" in body or "doesn't exist" in body:

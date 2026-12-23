@@ -9,6 +9,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -19,6 +20,17 @@ import telegram
 ROOT = Path(__file__).resolve().parent
 CONFIG = json.loads((ROOT / "config.json").read_text())
 LEADS_PATH = ROOT / "leads.json"
+DESK_ID_PATH = ROOT / "desk_id.txt"
+
+
+def desk_id() -> str:
+    if DESK_ID_PATH.exists():
+        saved = DESK_ID_PATH.read_text().strip()
+        if saved:
+            return saved
+    generated = uuid.uuid4().hex[:12]
+    DESK_ID_PATH.write_text(generated + "\n")
+    return generated
 STATE = {
     "running": False,
     "dry_run": bool(CONFIG.get("dry_run", True)),
@@ -210,7 +222,8 @@ def scan() -> list[dict]:
 
 def _scan() -> list[dict]:
     found = []
-    for item in browsers.open_browsers(CONFIG):
+    open_list, manager_ok = browsers.discover(CONFIG)
+    for item in open_list:
         row = dict(item)
         try:
             row.update(telegram.inspect(item["endpoint"]))
@@ -218,7 +231,7 @@ def _scan() -> list[dict]:
             row.update({"username": "", "status": "error", "detail": str(exc)[:180], "url": ""})
         found.append(row)
 
-    report_accounts(found)
+    report_accounts(found, browser_manager_ok=manager_ok, open_browsers=len(open_list))
 
     with LOCK:
         STATE["accounts"] = found
@@ -227,7 +240,7 @@ def _scan() -> list[dict]:
     return found
 
 
-def report_accounts(found: list[dict]) -> None:
+def report_accounts(found: list[dict], browser_manager_ok: bool = True, open_browsers: int | None = None) -> None:
     global LAST_PUSH_STATE
     report = []
     for row in found:
@@ -254,18 +267,24 @@ def report_accounts(found: list[dict]) -> None:
             "adds_cap": limits.get("cap"),
             "next_add_at": int(limits["next_at"]) if limits.get("next_at") else None,
         })
-    if report:
-        code, body = snaps("/api/tg-desk/accounts", {"accounts": report})
-        reason = ""
-        if code != 200:
-            reason = str(body.get("reason") or body.get("message") or body.get("title") or "")[:120]
-        state = f"{code}:{len(report)}:{reason}"
-        if state != LAST_PUSH_STATE:
-            LAST_PUSH_STATE = state
-            if code == 200:
-                note(f"Pushed {len(report)} account(s) to 21snaps (HTTP {code}).")
-            else:
-                note(f"Push to 21snaps failed (HTTP {code})" + (f": {reason}" if reason else "") + ".")
+    payload = {
+        "desk_id": desk_id(),
+        "vps": current_vps(),
+        "browser_manager_ok": bool(browser_manager_ok),
+        "open_browsers": len(found) if open_browsers is None else int(open_browsers),
+        "accounts": report,
+    }
+    code, body = snaps("/api/tg-desk/accounts", payload)
+    reason = ""
+    if code != 200:
+        reason = str(body.get("reason") or body.get("message") or body.get("title") or "")[:120]
+    state = f"{code}:{len(report)}:{int(bool(browser_manager_ok))}:{reason}"
+    if state != LAST_PUSH_STATE:
+        LAST_PUSH_STATE = state
+        if code == 200:
+            note(f"Synced {len(report)} account(s) to 21snaps (HTTP {code}).")
+        else:
+            note(f"Push to 21snaps failed (HTTP {code})" + (f": {reason}" if reason else "") + ".")
 
 
 def next_hardcoded_lead(leads: list[dict]) -> dict | None:
