@@ -23,6 +23,7 @@ STATE = {
     "running": False,
     "dry_run": bool(CONFIG.get("dry_run", True)),
     "lead_source": CONFIG.get("lead_source") or "hardcoded",
+    "vps": str(CONFIG.get("vps") or "UNKNOWN"),
     "accounts": [],
     "leads": [],
     "settings": {},
@@ -75,10 +76,33 @@ def clean_username(value: str) -> str:
     return str(value or "").strip().lstrip("@").lower()
 
 
+def clean_vps(value: str) -> str:
+    text = " ".join(str(value or "").split())[:80]
+    return text or "UNKNOWN"
+
+
+def current_vps() -> str:
+    return clean_vps(CONFIG.get("vps") or STATE.get("vps") or "UNKNOWN")
+
+
+def save_vps(value: str) -> str:
+    reload_config()
+    vps = clean_vps(value)
+    CONFIG["vps"] = vps
+    (ROOT / "config.json").write_text(json.dumps(CONFIG, indent=2) + "\n")
+    with LOCK:
+        STATE["vps"] = vps
+        found = list(STATE["accounts"])
+    note("VPS set to " + vps + ". Existing accounts will update.")
+    report_accounts(found)
+    return vps
+
+
 def reload_config() -> None:
     CONFIG.clear()
     CONFIG.update(json.loads((ROOT / "config.json").read_text()))
     STATE["lead_source"] = CONFIG.get("lead_source") or "hardcoded"
+    STATE["vps"] = clean_vps(CONFIG.get("vps") or "UNKNOWN")
 
 
 def load_leads() -> list[dict]:
@@ -181,6 +205,16 @@ def _scan() -> list[dict]:
             row.update({"username": "", "status": "error", "detail": str(exc)[:180], "url": ""})
         found.append(row)
 
+    report_accounts(found)
+
+    with LOCK:
+        STATE["accounts"] = found
+    load_leads()
+    settings()
+    return found
+
+
+def report_accounts(found: list[dict]) -> None:
     report = []
     for row in found:
         username = clean_username(row.get("username") or "")
@@ -199,6 +233,7 @@ def _scan() -> list[dict]:
             "bio": row.get("bio") or "",
             "browser": row.get("browser"),
             "profile": row.get("profile"),
+            "vps": current_vps(),
             "status": row.get("status"),
             "detail": row.get("detail"),
             "adds_today": limits.get("adds") or 0,
@@ -207,12 +242,6 @@ def _scan() -> list[dict]:
         })
     if report:
         snaps("/api/tg-desk/accounts", {"accounts": report})
-
-    with LOCK:
-        STATE["accounts"] = found
-    load_leads()
-    settings()
-    return found
 
 
 def next_hardcoded_lead(leads: list[dict]) -> dict | None:
@@ -339,6 +368,8 @@ class Handler(BaseHTTPRequestHandler):
             note("Dry run is " + ("on." if STATE["dry_run"] else "off. Openers will be sent."))
         elif self.path == "/api/scan":
             scan()
+        elif self.path == "/api/vps":
+            save_vps(body.get("vps") or "")
         self._send(200, b'{"ok":true}', "application/json")
 
 

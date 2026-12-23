@@ -4,6 +4,8 @@ Local app for Telegram Web windows that are already open in AdsPower or Linken S
 
 It attaches to each open Telegram window, opens Settings, reads the photo, name, number, username, and bio, then reports that profile to the 21snaps dashboard.
 
+On the local desk page, the VPS name starts as `UNKNOWN`. When you save a VPS later, such as `127.0.0.1:7777`, the same Telegram cards update to that VPS. 21snaps groups the cards by VPS.
+
 Dashboard: https://21snaps.laravel.cloud/tg-desk
 
 ## Usernames
