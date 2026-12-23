@@ -24,7 +24,7 @@ if errorlevel 1 goto fail
 if errorlevel 1 goto fail
 
 echo Starting the desk...
-start "" "http://127.0.0.1:8765"
+echo Open http://127.0.0.1:8765 if you want the local desk page.
 %PY% desk.py
 echo.
 echo The desk stopped.

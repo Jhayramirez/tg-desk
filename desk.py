@@ -205,6 +205,7 @@ def apply_checkpoints(rows: list) -> None:
             "interval_min": int(row.get("interval_min") or conf["interval_min"]),
             "interval_max": int(row.get("interval_max") or conf["interval_max"]),
             "next_at": float(next_at) if next_at else 0,
+            "hold": "PEER_FLOOD" if str(row.get("hold_reason") or "").upper() == "PEER_FLOOD" and float(next_at or 0) > time.time() else "",
         }
 
 
@@ -230,6 +231,7 @@ def fresh_limits(username: str) -> dict:
         "interval_min": int(current.get("interval_min") or conf["interval_min"]),
         "interval_max": int(current.get("interval_max") or conf["interval_max"]),
         "next_at": 0,
+        "hold": "",
     }
 
 
@@ -257,13 +259,16 @@ def mark_account(username: str, counted: bool, cooldown: bool = True) -> None:
         if wait_max < wait_min:
             wait_max = wait_min
         limits["next_at"] = time.time() + random.randint(wait_min, wait_max)
+        limits["hold"] = ""
     else:
         limits["next_at"] = 0
+        limits["hold"] = ""
 
 
 def pause_account(username: str, seconds: int = 3600) -> None:
     limits = ACCOUNT_LIMITS.setdefault(username, fresh_limits(username))
     limits["next_at"] = time.time() + max(60, int(seconds))
+    limits["hold"] = "PEER_FLOOD"
     snaps("/api/tg-desk/pause", {"account": username, "seconds": max(60, int(seconds)), "reason": "PEER_FLOOD"})
 
 
@@ -424,6 +429,47 @@ def work_once() -> None:
             return
 
 
+def decorate_accounts(accounts: list) -> list[dict]:
+    now = time.time()
+    rows = []
+    for row in accounts or []:
+        if not isinstance(row, dict):
+            continue
+        item = dict(row)
+        username = clean_username(row.get("username") or "")
+        limits = ACCOUNT_LIMITS.get(username) or {}
+        next_at = float(limits.get("next_at") or 0)
+        wait = max(0, int(next_at - now)) if next_at else 0
+        hold = str(limits.get("hold") or "")
+        if hold and wait <= 0:
+            hold = ""
+            if username and username in ACCOUNT_LIMITS:
+                ACCOUNT_LIMITS[username]["hold"] = ""
+        cap = int(limits.get("cap") or 0)
+        adds = int(limits.get("adds") or 0)
+        item["adds_today"] = adds
+        item["adds_cap"] = cap
+        item["resume_unix"] = int(next_at) if next_at and wait > 0 else None
+        item["wait_seconds"] = wait
+        if hold == "PEER_FLOOD" and wait > 0:
+            item["wait_state"] = "peer_flood"
+            item["wait_label"] = "PEER_FLOOD pause"
+        elif cap > 0 and adds >= cap:
+            item["wait_state"] = "capped"
+            item["wait_label"] = "Daily cap reached"
+        elif wait > 0:
+            item["wait_state"] = "cooldown"
+            item["wait_label"] = "Cooldown"
+        elif row.get("status") == "ok":
+            item["wait_state"] = "ready"
+            item["wait_label"] = "Ready"
+        else:
+            item["wait_state"] = "blocked"
+            item["wait_label"] = str(row.get("status") or "—")
+        rows.append(item)
+    return rows
+
+
 def finish_lead(leads: list[dict], lead: dict, lead_id, status: str, note_text: str, opener: str) -> None:
     if lead_id is not None:
         snaps("/api/tg-desk/finish", {"id": lead_id, "status": status, "note": note_text, "opener": opener})
@@ -468,7 +514,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/state":
             load_leads()
             with LOCK:
-                payload = json.dumps(STATE).encode()
+                payload_state = dict(STATE)
+                payload_state["accounts"] = decorate_accounts(STATE.get("accounts") or [])
+                payload = json.dumps(payload_state).encode()
             self._send(200, payload, "application/json")
             return
         page = (ROOT / "web" / "index.html").read_bytes()

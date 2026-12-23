@@ -18,9 +18,9 @@ The desk claims waiting usernames from the 21snaps dashboard.
 2. Open AdsPower and leave the Telegram profiles open.
 3. Double-click `run.bat`.
 
-`run.bat` installs what the desk needs, starts it, and opens http://127.0.0.1:8765.
+`run.bat` installs what the desk needs and starts it. It does not open a browser. Open http://127.0.0.1:8765 yourself if you want the local desk page. The local table shows each profile's wait, PEER_FLOOD pause, and resume time.
 
-Then open http://127.0.0.1:8765 on that PC. The account cards show up on the 21snaps dashboard.
+The account cards show up on the 21snaps dashboard.
 
 ## Mac
 

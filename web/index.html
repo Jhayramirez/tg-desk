@@ -6,7 +6,7 @@
     <title>Telegram desk</title>
     <style>
         body { margin: 0; background: #12141a; color: #e8eaed; font: 15px/1.45 ui-sans-serif, system-ui, sans-serif; }
-        main { max-width: 920px; margin: 0 auto; padding: 28px 18px 50px; }
+        main { max-width: 1180px; margin: 0 auto; padding: 28px 18px 50px; }
         h1 { margin: 0 0 6px; }
         p { color: #9aa3b2; }
         button { background: #5865f2; color: white; border: 0; border-radius: 8px; padding: 8px 12px; margin-right: 8px; font-weight: 600; cursor: pointer; }
@@ -19,6 +19,12 @@
         table { width: 100%; border-collapse: collapse; margin-top: 14px; }
         th, td { text-align: left; padding: 8px 6px; border-top: 1px solid #2a3140; }
         .ok { color: #3dd68c; } .bad { color: #ff6b6b; } .wait { color: #f0c14b; }
+        .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 700; }
+        .pill.ready { background: rgba(61,214,140,.14); color: #3dd68c; }
+        .pill.cooldown { background: rgba(240,193,75,.14); color: #f0c14b; }
+        .pill.peer_flood { background: rgba(255,107,107,.16); color: #ff8b8b; }
+        .pill.capped, .pill.blocked { background: rgba(255,107,107,.12); color: #ff8b8b; }
+        .resume { color: #c5cdd8; font-variant-numeric: tabular-nums; }
         pre { white-space: pre-wrap; color: #c5cdd8; }
         label { color: #c5cdd8; display: block; margin: 12px 0 6px; }
         input[type="text"] {
@@ -47,7 +53,7 @@
     </p>
     <p id="mode"></p>
     <table>
-        <thead><tr><th>VPS</th><th>Browser</th><th>Profile</th><th>Telegram</th><th>Name</th><th>Phone</th><th>Status</th></tr></thead>
+        <thead><tr><th>VPS</th><th>Browser</th><th>Profile</th><th>Telegram</th><th>Name</th><th>Phone</th><th>Adds</th><th>Wait</th><th>Resume</th><th>Status</th></tr></thead>
         <tbody id="rows"></tbody>
     </table>
     <h2>Log</h2>
@@ -60,6 +66,35 @@ async function post(path, body) {
 }
 async function saveVps() {
     await post('/api/vps', { vps: document.getElementById('vps').value });
+}
+function esc(value) {
+    return String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+}
+function clock(seconds) {
+    seconds = Math.max(0, Number(seconds) || 0);
+    const h = Math.floor(seconds / 3600);
+    const m = Math.floor((seconds % 3600) / 60);
+    const s = seconds % 60;
+    if (h) return h + 'h ' + String(m).padStart(2, '0') + 'm ' + String(s).padStart(2, '0') + 's';
+    return String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
+}
+function addsLabel(row) {
+    const adds = Number(row.adds_today || 0);
+    const cap = Number(row.adds_cap || 0);
+    return cap > 0 ? adds + ' / ' + cap : String(adds);
+}
+function resumeLabel(row) {
+    const next = Number(row.resume_unix || 0);
+    const wait = next ? Math.max(0, next - Math.floor(Date.now() / 1000)) : 0;
+    if (!next || wait <= 0) return '—';
+    const at = new Date(next * 1000);
+    const time = at.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    return clock(wait) + ' · ' + time;
+}
+function tickResume() {
+    document.querySelectorAll('[data-resume]').forEach(cell => {
+        cell.textContent = resumeLabel({ resume_unix: Number(cell.dataset.resume || 0) });
+    });
 }
 async function refresh() {
     const state = await (await fetch('/api/state')).json();
@@ -76,18 +111,22 @@ async function refresh() {
     runState.querySelector('span').textContent = running ? 'Running' : 'Stopped';
     document.getElementById('mode').textContent = (running ? 'Worker is running.' : 'Worker is stopped.') + ' Pulling usernames from 21snaps and sending opener text and photos inside the open Telegram.';
     document.getElementById('rows').innerHTML = (state.accounts || []).map(row => `<tr>
-        <td>${vps || 'UNKNOWN'}</td>
-        <td>${row.browser || ''}</td>
-        <td>${row.profile || ''}</td>
-        <td>${row.username ? '@' + row.username : '—'}</td>
-        <td>${row.name || '—'}</td>
-        <td>${row.phone ? '+' + String(row.phone).replace(/^\+/, '') : '—'}</td>
-        <td class="${row.status === 'ok' ? 'ok' : 'bad'}">${row.status || ''}${row.detail ? ' · ' + row.detail : ''}</td>
-    </tr>`).join('') || '<tr><td colspan="7">No open AdsPower or Linken browser answered.</td></tr>';
+        <td>${esc(vps || 'UNKNOWN')}</td>
+        <td>${esc(row.browser || '')}</td>
+        <td>${esc(row.profile || '')}</td>
+        <td>${row.username ? '@' + esc(row.username) : '—'}</td>
+        <td>${esc(row.name || '—')}</td>
+        <td>${row.phone ? '+' + esc(String(row.phone).replace(/^\+/, '')) : '—'}</td>
+        <td>${esc(addsLabel(row))}</td>
+        <td><span class="pill ${esc(row.wait_state || 'blocked')}">${esc(row.wait_label || '—')}</span></td>
+        <td class="resume" data-resume="${Number(row.resume_unix || 0)}">${esc(resumeLabel(row))}</td>
+        <td class="${row.status === 'ok' ? 'ok' : 'bad'}">${esc(row.status || '')}${row.detail ? ' · ' + esc(row.detail) : ''}</td>
+    </tr>`).join('') || '<tr><td colspan="10">No open AdsPower or Linken browser answered.</td></tr>';
     document.getElementById('log').textContent = (state.log || []).join('\n');
 }
 refresh();
 setInterval(refresh, 3000);
+setInterval(tickResume, 1000);
 </script>
 </body>
 </html>
