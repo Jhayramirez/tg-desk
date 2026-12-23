@@ -410,29 +410,30 @@ def send_opener(endpoint: str, username: str, messages: list[str]) -> None:
             search.fill("@" + clean)
             page.wait_for_timeout(2500)
 
-            clicked = page.evaluate(
-                """(target) => {
-                  const want = '@' + target.toLowerCase();
-                  const items = Array.from(document.querySelectorAll('.ListItem, .chatlist-chat, .search-group .ListItem, [role="button"]'));
-                  for (const el of items) {
-                    const txt = (el.innerText || '').toLowerCase();
-                    if (txt.includes(want)) {
-                      el.click();
-                      return true;
-                    }
-                  }
-                  const first = document.querySelector('.search-section .ListItem, .chatlist-chat');
-                  if (first) {
-                    first.click();
-                    return true;
-                  }
-                  return false;
-                }""",
-                clean,
-            )
+            clicked = False
+            for sel in [".ListItem.chat-item-clickable.search-result", ".search-result", ".chatlist-chat"]:
+                try:
+                    loc = page.locator(sel).first
+                    if loc.is_visible():
+                        loc.click(timeout=8000)
+                        clicked = True
+                        break
+                except Exception:
+                    continue
+            if not clicked:
+                try:
+                    clicked = page.evaluate(
+                        """() => {
+                          const el = document.querySelector('.search-result, .ListItem.chat-item-clickable');
+                          if (el) { el.click(); return true; }
+                          return false;
+                        }"""
+                    )
+                except Exception:
+                    clicked = False
             if not clicked:
                 raise RuntimeError("Telegram search found no user @" + clean)
-            page.wait_for_timeout(1500)
+            page.wait_for_timeout(1800)
 
         body = (page.inner_text("body") or "").lower()
         if "no user" in body or "username not found" in body or "doesn't exist" in body:
