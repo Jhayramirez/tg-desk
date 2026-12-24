@@ -43,6 +43,8 @@ STATE = {
     "leads": [],
     "settings": {},
     "log": [],
+    "scanning": False,
+    "scanned": False,
 }
 LOCK = threading.Lock()
 SCAN_LOCK = threading.Lock()
@@ -333,7 +335,14 @@ def pause_account(username: str, seconds: int = 3600, reason: str = "PEER_FLOOD"
 
 def scan() -> list[dict]:
     with SCAN_LOCK:
-        return _scan()
+        with LOCK:
+            STATE["scanning"] = True
+        try:
+            return _scan()
+        finally:
+            with LOCK:
+                STATE["scanning"] = False
+                STATE["scanned"] = True
 
 
 def _scan() -> list[dict]:
