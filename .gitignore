@@ -3,6 +3,7 @@ __pycache__/
 leads.json
 desk_id.txt
 excluded.json
+panel_seen.json
 .venv/
 venv/
 .python/

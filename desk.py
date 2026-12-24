@@ -30,6 +30,7 @@ CONFIG = json.loads((ROOT / "config.json").read_text())
 LEADS_PATH = ROOT / "leads.json"
 DESK_ID_PATH = ROOT / "desk_id.txt"
 EXCLUDED_PATH = ROOT / "excluded.json"
+PANEL_SEEN_PATH = ROOT / "panel_seen.json"
 
 
 def desk_id() -> str:
@@ -63,6 +64,13 @@ ACTIVITY: dict[str, str] = {}
 BUSY_ENDPOINTS: set[str] = set()
 LOG_QUEUE: list[dict] = []
 LOG_LOCK = threading.Lock()
+# Start, Stop and Needs check from the 21snaps cards. PANEL_LOCK is only held for dict work.
+PANEL_LOCK = threading.RLock()
+PANEL: dict[str, dict] = {}
+PANEL_STOPPED: dict[str, int] = {}
+PANEL_PENDING: dict[str, str | None] = {}
+FLOOD_PENDING: set[str] = set()
+EXCLUDED: set[str] | None = None
 CHECKPOINTS_READY = False
 LAST_PUSH_STATE = ""
 LAST_SETTINGS_STATE = ""
@@ -398,20 +406,27 @@ def fresh_limits(username: str) -> dict:
     }
 
 
-def load_excluded() -> set[str]:
-    if not EXCLUDED_PATH.exists():
-        return set()
+def read_local(path: Path, fallback):
     try:
-        saved = json.loads(EXCLUDED_PATH.read_text())
-    except json.JSONDecodeError:
-        return set()
-    if not isinstance(saved, list):
-        return set()
-    return {str(item).strip() for item in saved if str(item).strip()}
+        saved = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return fallback
+    return saved if isinstance(saved, type(fallback)) else fallback
+
+
+def load_excluded() -> set[str]:
+    global EXCLUDED
+    with PANEL_LOCK:
+        if EXCLUDED is None:
+            EXCLUDED = {str(item).strip() for item in read_local(EXCLUDED_PATH, []) if str(item).strip()}
+        return set(EXCLUDED)
 
 
 def save_excluded(keys: set[str]) -> None:
-    EXCLUDED_PATH.write_text(json.dumps(sorted(keys), indent=2) + "\n")
+    global EXCLUDED
+    with PANEL_LOCK:
+        EXCLUDED = set(keys)
+        EXCLUDED_PATH.write_text(json.dumps(sorted(keys), indent=2) + "\n")
 
 
 def is_excluded(account: str) -> bool:
@@ -422,14 +437,143 @@ def set_account_included(account: str, included: bool) -> None:
     account = str(account or "").strip()
     if not account:
         return
-    keys = load_excluded()
-    if included:
-        keys.discard(account)
-        note(account + " is included again.")
-    else:
-        keys.add(account)
-        note(account + " is excluded from pulling.")
-    save_excluded(keys)
+    with PANEL_LOCK:
+        keys = load_excluded()
+        if included:
+            keys.discard(account)
+        else:
+            keys.add(account)
+        save_excluded(keys)
+        change = None if included else "off"
+        PANEL_PENDING[account] = change
+        if account in PANEL:
+            PANEL[account]["run_state"] = change
+    note(account + (" is included again." if included else " is excluded from pulling."))
+    push_panel_changes()
+
+
+def may_run(account: str) -> bool:
+    """True when this account may claim and send right now."""
+    if not account or is_excluded(account):
+        return False
+    with PANEL_LOCK:
+        row = PANEL.get(account) or {}
+        if account in FLOOD_PENDING or row.get("needs_check") or row.get("run_state") == "off":
+            return False
+        if row.get("run_state") == "on" and PANEL_STOPPED.get(account) != row.get("run_token"):
+            return True
+    return bool(STATE["running"])
+
+
+def panel_running() -> int:
+    with LOCK:
+        accounts = [account_key(row) for row in STATE.get("accounts") or []]
+    with PANEL_LOCK:
+        started = {key for key, row in PANEL.items() if row.get("run_state") == "on"}
+    return sum(1 for key in accounts if key in started and may_run(key))
+
+
+def push_panel_changes() -> None:
+    with PANEL_LOCK:
+        changes = dict(PANEL_PENDING)
+    if not changes:
+        return
+    code, _body = snaps("/api/tg-desk/controls", {
+        "desk_id": desk_id(),
+        "changes": [{"account": key, "run_state": value} for key, value in changes.items()],
+    }, timeout=15)
+    if code == 200:
+        with PANEL_LOCK:
+            for key, value in changes.items():
+                if key in PANEL_PENDING and PANEL_PENDING[key] == value:
+                    del PANEL_PENDING[key]
+
+
+def pull_controls() -> None:
+    with PANEL_LOCK:
+        flooded = list(FLOOD_PENDING)
+    for account in flooded:
+        send_flood(account)
+    push_panel_changes()
+    code, body = snaps("/api/tg-desk/controls?desk_id=" + desk_id(), timeout=15)
+    if code != 200:
+        return
+    started = []
+    with PANEL_LOCK:
+        fresh = {}
+        for row in body.get("controls") or []:
+            key = clean_username(row.get("username") or "")
+            if key:
+                fresh[key] = {
+                    "run_state": PANEL_PENDING[key] if key in PANEL_PENDING else row.get("run_state"),
+                    "run_token": int(row.get("run_token") or 0),
+                    "needs_check": bool(row.get("needs_check")),
+                }
+        changed = fresh != PANEL
+        PANEL.clear()
+        PANEL.update(fresh)
+        seen = read_local(PANEL_SEEN_PATH, {}) if changed else {}
+        for key, row in fresh.items():
+            # Each Start press includes the account once. A later untick on the desk still wins.
+            if changed and row["run_state"] == "on" and seen.get(key) != row["run_token"]:
+                seen[key] = row["run_token"]
+                started.append(key)
+        if started:
+            save_excluded(load_excluded() - set(started))
+            PANEL_SEEN_PATH.write_text(json.dumps(seen, indent=2) + "\n")
+    for key in started:
+        note(key + " was started from 21snaps.")
+    if changed:
+        publish_accounts()
+
+
+def controls_loop() -> None:
+    while True:
+        try:
+            pull_controls()
+        except Exception as exc:
+            note(str(exc)[:180], "error")
+        time.sleep(3)
+
+
+def stop_all() -> None:
+    with PANEL_LOCK:
+        for key, row in PANEL.items():
+            if row.get("run_state") == "on":
+                PANEL_STOPPED[key] = row.get("run_token")
+                PANEL_PENDING[key] = None
+    STATE["running"] = False
+    note("Worker stopped.")
+    push_panel_changes()
+    publish_accounts()
+
+
+def send_flood(account: str) -> None:
+    code, _body = snaps("/api/tg-desk/pause", {"account": account, "seconds": 3600, "reason": "PEER_FLOOD"}, timeout=20)
+    if code in {200, 404}:
+        with PANEL_LOCK:
+            PANEL.setdefault(account, {})["needs_check"] = True
+            FLOOD_PENDING.discard(account)
+
+
+def flood_account(account: str) -> None:
+    """Turn an account off after PEER_FLOOD until someone clears it on 21snaps."""
+    with PANEL_LOCK:
+        FLOOD_PENDING.add(account)
+    with LIMITS_LOCK:
+        limits = ACCOUNT_LIMITS.setdefault(account, fresh_limits(account))
+        limits["next_at"] = time.time() + 3600
+        limits["hold"] = "PEER_FLOOD"
+    send_flood(account)
+
+
+def release_lead(leads: list[dict], lead: dict, lead_id, account: str) -> None:
+    if lead_id is not None:
+        snaps("/api/tg-desk/release", {"id": lead_id, "account": account})
+        return
+    lead["status"] = "waiting"
+    lead["claimed_by"] = ""
+    save_leads(leads)
 
 
 def allow_account(username: str) -> str:
@@ -760,6 +904,7 @@ def _report_accounts(found: list[dict], browser_manager_ok: bool = True, open_br
             "vps": current_vps(),
             "status": row.get("status"),
             "detail": row.get("activity") or row.get("detail"),
+            "active": row.get("status") == "ok" and may_run(key),
         }
         if limits:
             item["adds_today"] = int(limits.get("adds") or 0)
@@ -801,7 +946,7 @@ def next_hardcoded_lead(leads: list[dict]) -> dict | None:
 
 def process_account(row: dict) -> None:
     account = account_key(row)
-    if not account or not STATE["running"] or allow_account(account):
+    if not may_run(account) or allow_account(account):
         return
     leads = load_leads()
     if STATE["lead_source"] == "snaps":
@@ -853,8 +998,8 @@ def process_account(row: dict) -> None:
             note(f"Telegram asked {label} to wait after looking up {target_label}. Holding the lead.")
             return
         except telegram.PeerFlood:
-            pause_account(account, 3600)
-            note(f"PEER_FLOOD on {label}. Holding {target_label} and pausing for 1 hour.")
+            flood_account(account)
+            note(f"PEER_FLOOD on {label} with {target_label}. Account is off until you check it and press Clear on 21snaps.")
             return
         except Exception as exc:
             finish_lead(leads, lead, lead_id, "failed", str(exc)[:180], "")
@@ -863,6 +1008,10 @@ def process_account(row: dict) -> None:
             return
 
         time.sleep(random.randint(5, 12))
+        if not may_run(account):
+            release_lead(leads, lead, lead_id, account)
+            note(f"{label} was stopped. {target_label} went back to the list.")
+            return
         set_activity(account, "Writing opener for " + target_label)
         note(f"{label} found {target_label}, writing opener")
         publish_accounts()
@@ -893,6 +1042,10 @@ def process_account(row: dict) -> None:
         try:
             parts = [{"type": "text", "text": text}]
             time.sleep(random.randint(4, 11))
+            if not may_run(account):
+                release_lead(leads, lead, lead_id, account)
+                note(f"{label} was stopped before sending. {target_label} went back to the list.")
+                return
             set_activity(account, "Sending to " + target_label)
             note(f"{label} sending to {target_label}")
             publish_accounts()
@@ -921,13 +1074,13 @@ def process_account(row: dict) -> None:
             note(f"Telegram asked {label} to wait. Holding {target_label}.")
             return
         except telegram.PeerFlood:
-            pause_account(account, 3600)
-            note(f"PEER_FLOOD on {label}. Holding {target_label} and pausing for 1 hour.")
+            flood_account(account)
+            note(f"PEER_FLOOD on {label} with {target_label}. Account is off until you check it and press Clear on 21snaps.")
             return
         except Exception as exc:
             if "PEER_FLOOD" in str(exc).upper():
-                pause_account(account, 3600)
-                note(f"PEER_FLOOD on {label}. Holding {target_label} and pausing for 1 hour.")
+                flood_account(account)
+                note(f"PEER_FLOOD on {label} with {target_label}. Account is off until you check it and press Clear on 21snaps.")
                 return
             if "FLOOD_WAIT" in str(exc).upper():
                 digits = "".join(ch for ch in str(exc) if ch.isdigit())
@@ -960,7 +1113,7 @@ def work_once() -> None:
         account = account_key(row)
         if row.get("status") != "ok" or not account:
             continue
-        if is_excluded(account) or allow_account(account):
+        if not may_run(account) or allow_account(account):
             continue
         with LOCK:
             busy = account in ACTIVITY
@@ -1005,9 +1158,15 @@ def decorate_accounts(accounts: list) -> list[dict]:
         item["wait_seconds"] = wait
         item["included"] = not is_excluded(username)
         item["account_key"] = username
+        with PANEL_LOCK:
+            panel = dict(PANEL.get(username) or {})
+            needs_check = bool(panel.get("needs_check")) or username in FLOOD_PENDING
         if waiting_checkpoint:
             item["wait_state"] = "blocked"
             item["wait_label"] = "Syncing wait"
+        elif needs_check:
+            item["wait_state"] = "peer_flood"
+            item["wait_label"] = "Needs check"
         elif not item["included"]:
             item["wait_state"] = "blocked"
             item["wait_label"] = "Excluded"
@@ -1026,6 +1185,9 @@ def decorate_accounts(accounts: list) -> list[dict]:
         elif activity:
             item["wait_state"] = "cooldown"
             item["wait_label"] = activity
+        elif panel.get("run_state") == "off":
+            item["wait_state"] = "blocked"
+            item["wait_label"] = "Stopped on 21snaps"
         elif row.get("status") == "ok":
             item["wait_state"] = "ready"
             item["wait_label"] = "Ready"
@@ -1052,19 +1214,17 @@ def scan_loop() -> None:
             scan()
         except Exception as exc:
             note(str(exc)[:180])
-        time.sleep(20 if STATE["running"] else 8)
+        time.sleep(20 if STATE["running"] or panel_running() else 8)
 
 
 def loop() -> None:
     while True:
         try:
-            if STATE["running"]:
+            if STATE["running"] or panel_running():
                 work_once()
-            else:
-                scan()
         except Exception as exc:
             note(str(exc)[:180])
-        time.sleep(random.randint(3, 5) if STATE["running"] else random.randint(11, 19))
+        time.sleep(random.randint(3, 5))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1092,6 +1252,7 @@ class Handler(BaseHTTPRequestHandler):
                 payload_state = dict(STATE)
                 accounts = [dict(row) for row in (STATE.get("accounts") or []) if isinstance(row, dict)]
             payload_state["accounts"] = decorate_accounts(accounts)
+            payload_state["panel_running"] = panel_running()
             payload = json.dumps(payload_state).encode()
             self._send(200, payload, "application/json")
             return
@@ -1106,10 +1267,9 @@ class Handler(BaseHTTPRequestHandler):
             if not STATE["running"]:
                 STATE["running"] = True
                 note("Worker started.")
+                publish_accounts()
         elif self.path == "/api/stop":
-            if STATE["running"]:
-                STATE["running"] = False
-                note("Worker stopped.")
+            stop_all()
         elif self.path == "/api/scan":
             scan()
         elif self.path == "/api/vps":
@@ -1127,6 +1287,7 @@ def main() -> None:
     start_browser_pool()
     threading.Thread(target=log_loop, daemon=True).start()
     threading.Thread(target=heartbeat_loop, daemon=True).start()
+    threading.Thread(target=controls_loop, daemon=True).start()
     threading.Thread(target=scan_loop, daemon=True).start()
     threading.Thread(target=loop, daemon=True).start()
     port = int(CONFIG.get("port") or 8765)

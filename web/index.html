@@ -127,11 +127,12 @@ async function refresh() {
     document.getElementById('vps-status').textContent = 'This desk reports as ' + (vps || 'UNKNOWN') + '.';
     const running = !!state.running;
     document.getElementById('start').disabled = running;
-    document.getElementById('stop').disabled = !running;
+    const fromPanel = Number(state.panel_running || 0);
+    document.getElementById('stop').disabled = !running && !fromPanel;
     const runState = document.getElementById('run-state');
-    runState.className = 'run-state ' + (running ? 'on' : 'off');
-    runState.querySelector('span').textContent = running ? 'Running' : 'Stopped';
-    document.getElementById('mode').textContent = (running ? 'Worker is running.' : 'Worker is stopped.') + ' Pulling usernames from 21snaps, looking each person up, then sending one unique text opener. A miss waits before the next search.';
+    runState.className = 'run-state ' + (running || fromPanel ? 'on' : 'off');
+    runState.querySelector('span').textContent = running ? 'Running' : (fromPanel ? fromPanel + ' started from 21snaps' : 'Stopped');
+    document.getElementById('mode').textContent = (running ? 'Worker is running.' : (fromPanel ? 'Only accounts started from 21snaps are running.' : 'Worker is stopped.')) + ' Pulling usernames from 21snaps, looking each person up, then sending one unique text opener. A miss waits before the next search.';
     const scanning = scanBusy || !!state.scanning || !state.scanned;
     setScanning(scanning, scanning ? 'Scanning open AdsPower and Linken browsers…' : '');
     document.getElementById('rows').innerHTML = (state.accounts || []).map(row => `<tr>
