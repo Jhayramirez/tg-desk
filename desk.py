@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import random
 import threading
 import time
@@ -55,10 +56,11 @@ LIMITS_LOCK = threading.Lock()
 REPORT_LOCK = threading.Lock()
 ACCOUNT_LIMITS: dict[str, dict] = {}
 ACTIVITY: dict[str, str] = {}
+BUSY_ENDPOINTS: set[str] = set()
 CHECKPOINTS_READY = False
 LAST_PUSH_STATE = ""
 LAST_SETTINGS_STATE = ""
-SCAN_WORKERS = 12
+SCAN_WORKERS = 6
 
 
 def note(text: str) -> None:
@@ -418,10 +420,89 @@ def heartbeat_loop() -> None:
         time.sleep(15)
 
 
+def browser_job_entry(payload: dict, queue) -> None:
+    try:
+        queue.put(execute_browser_job(payload))
+    except Exception as exc:
+        queue.put({"ok": False, "error": "error", "detail": str(exc)[:180]})
+
+
+def execute_browser_job(payload: dict) -> dict:
+    kind = str(payload.get("kind") or "")
+    endpoint = str(payload.get("endpoint") or "")
+    lead = payload.get("lead") or {}
+    try:
+        if kind == "inspect":
+            return {"ok": True, "data": telegram.inspect(endpoint)}
+        if kind == "resolve":
+            return {"ok": True, "data": telegram.resolve_username(endpoint, lead)}
+        if kind == "send":
+            telegram.send_opener(endpoint, lead, payload.get("messages") or [], payload.get("parts") or [])
+            return {"ok": True, "data": {}}
+        return {"ok": False, "error": "error", "detail": "Unknown browser job."}
+    except telegram.UserNotFound as exc:
+        return {"ok": False, "error": "not_found", "detail": str(exc)[:180]}
+    except telegram.WorkerNotReady as exc:
+        return {"ok": False, "error": "worker", "detail": str(exc)[:180]}
+    except telegram.FloodWait as exc:
+        return {"ok": False, "error": "flood_wait", "detail": str(exc)[:180], "seconds": int(exc.seconds)}
+    except telegram.PeerFlood as exc:
+        return {"ok": False, "error": "peer_flood", "detail": str(exc)[:180]}
+    except Exception as exc:
+        return {"ok": False, "error": "error", "detail": str(exc)[:180]}
+
+
+def run_browser_job(payload: dict, timeout: int = 90) -> dict:
+    ctx = multiprocessing.get_context("spawn")
+    queue = ctx.Queue()
+    proc = ctx.Process(target=browser_job_entry, args=(payload, queue))
+    proc.start()
+    proc.join(timeout)
+    if proc.is_alive():
+        proc.terminate()
+        proc.join(5)
+        if proc.is_alive():
+            proc.kill()
+        raise TimeoutError("Browser action timed out.")
+    try:
+        result = queue.get(timeout=2)
+    except Exception as exc:
+        raise RuntimeError("Browser action ended without a result.") from exc
+    if result.get("ok"):
+        return result.get("data") or {}
+    kind = str(result.get("error") or "")
+    detail = str(result.get("detail") or "Browser action failed.")
+    if kind == "not_found":
+        raise telegram.UserNotFound(detail)
+    if kind == "worker":
+        raise telegram.WorkerNotReady(detail)
+    if kind == "flood_wait":
+        raise telegram.FloodWait(detail, int(result.get("seconds") or 60))
+    if kind == "peer_flood":
+        raise telegram.PeerFlood(detail)
+    raise RuntimeError(detail)
+
+
+def set_endpoint_busy(endpoint: str, busy: bool) -> None:
+    if not endpoint:
+        return
+    with LOCK:
+        if busy:
+            BUSY_ENDPOINTS.add(endpoint)
+        else:
+            BUSY_ENDPOINTS.discard(endpoint)
+
+
 def inspect_browser(item: dict) -> dict:
+    endpoint = str(item.get("endpoint") or "")
+    with LOCK:
+        busy = endpoint in BUSY_ENDPOINTS
+        previous = next((dict(row) for row in (STATE.get("accounts") or []) if row.get("endpoint") == endpoint), None)
+    if busy and previous:
+        return previous
     row = dict(item)
     try:
-        row.update(telegram.inspect(item["endpoint"]))
+        row.update(run_browser_job({"kind": "inspect", "endpoint": endpoint}, timeout=45))
     except Exception as exc:
         row.update({"username": "", "status": "error", "detail": str(exc)[:180], "url": ""})
     return row
@@ -554,130 +635,121 @@ def process_account(row: dict) -> None:
 
     label = ("@" + row["username"]) if row.get("username") else (row.get("name") or account)
     target_label = telegram.lead_label(target)
+    endpoint = str(row.get("endpoint") or "")
     set_activity(account, "Looking up " + target_label)
+    set_endpoint_busy(endpoint, True)
     publish_accounts()
     note(f"{label} looking up {target_label}")
-    time.sleep(random.randint(3, 8))
-
     try:
-        telegram.resolve_username(row["endpoint"], target)
-    except telegram.UserNotFound:
-        finish_lead(leads, lead, lead_id, "not_found", "Telegram found no exact match for " + target_label + ".", "")
-        wait_account(account, random.randint(90, 180))
-        note(f"{target_label} was not found. Cooling down before the next search.")
-        set_activity(account, "")
-        publish_accounts()
-        return
-    except telegram.WorkerNotReady:
-        wait_account(account, random.randint(25, 50))
-        note(f"Telegram worker was not ready for {target_label}. Keeping it processing and waiting before retry.")
-        set_activity(account, "")
-        publish_accounts()
-        return
-    except telegram.FloodWait as exc:
-        pause_account(account, max(60, int(exc.seconds) + random.randint(8, 25)), "FLOOD_WAIT")
-        note(f"Telegram asked {label} to wait after looking up {target_label}. Holding the lead.")
-        set_activity(account, "")
-        publish_accounts()
-        return
-    except telegram.PeerFlood:
-        pause_account(account, 3600)
-        note(f"PEER_FLOOD on {label}. Holding {target_label} and pausing for 1 hour.")
-        set_activity(account, "")
-        publish_accounts()
-        return
-    except Exception as exc:
-        finish_lead(leads, lead, lead_id, "failed", str(exc)[:180], "")
-        wait_account(account, random.randint(50, 120))
-        note(f"Lookup failed for {target_label}: {exc}")
-        set_activity(account, "")
-        publish_accounts()
-        return
+        time.sleep(random.randint(3, 8))
 
-    time.sleep(random.randint(5, 12))
-    set_activity(account, "Writing opener for " + target_label)
-    publish_accounts()
-    opener_code, opener = snaps("/api/tg-desk/opener", {
-        "account": account,
-        "username": target.get("username") or "",
-        "name": target.get("name") or "",
-        "user_id": target.get("user_id") or "",
-    })
-    if opener_code != 200 or not opener.get("ok"):
-        reason = (opener or {}).get("error") or "Opener failed."
-        finish_lead(leads, lead, lead_id, "failed", reason, "")
-        wait_account(account, random.randint(50, 120))
-        note(reason)
-        set_activity(account, "")
-        publish_accounts()
-        return
-
-    text = str(((opener.get("messages") or [""])[0]) or "").strip()
-    if not text:
-        finish_lead(leads, lead, lead_id, "failed", "Opener had no text.", "")
-        wait_account(account, random.randint(50, 120))
-        note("Opener had no text.")
-        set_activity(account, "")
-        publish_accounts()
-        return
-
-    try:
-        parts = [{"type": "text", "text": text}]
-        time.sleep(random.randint(4, 11))
-        set_activity(account, "Sending to " + target_label)
-        publish_accounts()
-        telegram.send_opener(row["endpoint"], target, [text], parts)
-    except telegram.UserNotFound:
-        finish_lead(leads, lead, lead_id, "not_found", "Telegram found no exact match for " + target_label + ".", "")
-        wait_account(account, random.randint(90, 180))
-        note(f"{target_label} was not found. Cooling down before the next search.")
-        set_activity(account, "")
-        publish_accounts()
-        return
-    except telegram.WorkerNotReady:
-        wait_account(account, random.randint(25, 50))
-        note(f"Telegram worker was not ready for {target_label}. Keeping it processing and waiting before retry.")
-        set_activity(account, "")
-        publish_accounts()
-        return
-    except telegram.FloodWait as exc:
-        pause_account(account, max(60, int(exc.seconds) + random.randint(8, 25)), "FLOOD_WAIT")
-        note(f"Telegram asked {label} to wait. Holding {target_label}.")
-        set_activity(account, "")
-        publish_accounts()
-        return
-    except telegram.PeerFlood:
-        pause_account(account, 3600)
-        note(f"PEER_FLOOD on {label}. Holding {target_label} and pausing for 1 hour.")
-        set_activity(account, "")
-        publish_accounts()
-        return
-    except Exception as exc:
-        if "PEER_FLOOD" in str(exc).upper():
+        try:
+            run_browser_job({"kind": "resolve", "endpoint": row["endpoint"], "lead": target}, timeout=90)
+        except TimeoutError:
+            wait_account(account, random.randint(25, 50))
+            note(f"Lookup timed out for {target_label}. Keeping it processing and waiting before retry.")
+            return
+        except telegram.UserNotFound:
+            finish_lead(leads, lead, lead_id, "not_found", "Telegram found no exact match for " + target_label + ".", "")
+            wait_account(account, random.randint(90, 180))
+            note(f"{target_label} was not found. Cooling down before the next search.")
+            return
+        except telegram.WorkerNotReady:
+            wait_account(account, random.randint(25, 50))
+            note(f"Telegram worker was not ready for {target_label}. Keeping it processing and waiting before retry.")
+            return
+        except telegram.FloodWait as exc:
+            pause_account(account, max(60, int(exc.seconds) + random.randint(8, 25)), "FLOOD_WAIT")
+            note(f"Telegram asked {label} to wait after looking up {target_label}. Holding the lead.")
+            return
+        except telegram.PeerFlood:
             pause_account(account, 3600)
             note(f"PEER_FLOOD on {label}. Holding {target_label} and pausing for 1 hour.")
-            set_activity(account, "")
-            publish_accounts()
             return
-        if "FLOOD_WAIT" in str(exc).upper():
-            digits = "".join(ch for ch in str(exc) if ch.isdigit())
-            pause_account(account, max(60, int(digits) if digits else 60), "FLOOD_WAIT")
+        except Exception as exc:
+            finish_lead(leads, lead, lead_id, "failed", str(exc)[:180], "")
+            wait_account(account, random.randint(50, 120))
+            note(f"Lookup failed for {target_label}: {exc}")
+            return
+
+        time.sleep(random.randint(5, 12))
+        set_activity(account, "Writing opener for " + target_label)
+        publish_accounts()
+        opener_code, opener = snaps("/api/tg-desk/opener", {
+            "account": account,
+            "username": target.get("username") or "",
+            "name": target.get("name") or "",
+            "user_id": target.get("user_id") or "",
+        })
+        if opener_code != 200 or not opener.get("ok"):
+            reason = (opener or {}).get("error") or "Opener failed."
+            finish_lead(leads, lead, lead_id, "failed", reason, "")
+            wait_account(account, random.randint(50, 120))
+            note(reason)
+            return
+
+        text = str(((opener.get("messages") or [""])[0]) or "").strip()
+        if not text:
+            finish_lead(leads, lead, lead_id, "failed", "Opener had no text.", "")
+            wait_account(account, random.randint(50, 120))
+            note("Opener had no text.")
+            return
+
+        try:
+            parts = [{"type": "text", "text": text}]
+            time.sleep(random.randint(4, 11))
+            set_activity(account, "Sending to " + target_label)
+            publish_accounts()
+            run_browser_job({
+                "kind": "send",
+                "endpoint": row["endpoint"],
+                "lead": target,
+                "messages": [text],
+                "parts": parts,
+            }, timeout=90)
+        except TimeoutError:
+            wait_account(account, random.randint(25, 50))
+            note(f"Send timed out for {target_label}. Keeping it processing and waiting before retry.")
+            return
+        except telegram.UserNotFound:
+            finish_lead(leads, lead, lead_id, "not_found", "Telegram found no exact match for " + target_label + ".", "")
+            wait_account(account, random.randint(90, 180))
+            note(f"{target_label} was not found. Cooling down before the next search.")
+            return
+        except telegram.WorkerNotReady:
+            wait_account(account, random.randint(25, 50))
+            note(f"Telegram worker was not ready for {target_label}. Keeping it processing and waiting before retry.")
+            return
+        except telegram.FloodWait as exc:
+            pause_account(account, max(60, int(exc.seconds) + random.randint(8, 25)), "FLOOD_WAIT")
             note(f"Telegram asked {label} to wait. Holding {target_label}.")
-            set_activity(account, "")
-            publish_accounts()
             return
-        finish_lead(leads, lead, lead_id, "failed", str(exc)[:180], "")
-        wait_account(account, random.randint(50, 120))
-        note(f"Send failed for {target_label}: {exc}")
+        except telegram.PeerFlood:
+            pause_account(account, 3600)
+            note(f"PEER_FLOOD on {label}. Holding {target_label} and pausing for 1 hour.")
+            return
+        except Exception as exc:
+            if "PEER_FLOOD" in str(exc).upper():
+                pause_account(account, 3600)
+                note(f"PEER_FLOOD on {label}. Holding {target_label} and pausing for 1 hour.")
+                return
+            if "FLOOD_WAIT" in str(exc).upper():
+                digits = "".join(ch for ch in str(exc) if ch.isdigit())
+                pause_account(account, max(60, int(digits) if digits else 60), "FLOOD_WAIT")
+                note(f"Telegram asked {label} to wait. Holding {target_label}.")
+                return
+            finish_lead(leads, lead, lead_id, "failed", str(exc)[:180], "")
+            wait_account(account, random.randint(50, 120))
+            note(f"Send failed for {target_label}: {exc}")
+            return
+
+        finish_lead(leads, lead, lead_id, "done", "Opener sent.", text)
+        mark_account(account, True)
+        note(f"Sent opener to {target_label}")
+    finally:
+        set_endpoint_busy(endpoint, False)
         set_activity(account, "")
         publish_accounts()
-        return
-
-    finish_lead(leads, lead, lead_id, "done", "Opener sent.", text)
-    mark_account(account, True)
-    note(f"Sent opener to {target_label}")
-    set_activity(account, "")
-    publish_accounts()
 
 
 def work_once() -> None:
