@@ -158,7 +158,7 @@ async function refresh() {
     document.getElementById('log').textContent = (state.log || []).join('\n');
 }
 refresh();
-setInterval(refresh, 3000);
+setInterval(refresh, 1000);
 setInterval(tickResume, 1000);
 </script>
 </body>
