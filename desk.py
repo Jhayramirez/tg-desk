@@ -45,6 +45,8 @@ STATE = {
     "log": [],
     "scanning": False,
     "scanned": False,
+    "browser_manager_ok": True,
+    "open_browsers": 0,
 }
 LOCK = threading.Lock()
 SCAN_LOCK = threading.Lock()
@@ -345,9 +347,33 @@ def scan() -> list[dict]:
                 STATE["scanned"] = True
 
 
+def heartbeat(browser_manager_ok: bool | None = None, open_browsers: int | None = None) -> None:
+    with LOCK:
+        ok = STATE.get("browser_manager_ok", True) if browser_manager_ok is None else browser_manager_ok
+        count = STATE.get("open_browsers", 0) if open_browsers is None else open_browsers
+        STATE["browser_manager_ok"] = bool(ok)
+        STATE["open_browsers"] = int(count or 0)
+    snaps("/api/tg-desk/heartbeat", {
+        "desk_id": desk_id(),
+        "vps": current_vps(),
+        "browser_manager_ok": bool(ok),
+        "open_browsers": int(count or 0),
+    })
+
+
+def heartbeat_loop() -> None:
+    while True:
+        try:
+            heartbeat()
+        except Exception as exc:
+            note(str(exc)[:180])
+        time.sleep(15)
+
+
 def _scan() -> list[dict]:
     found = []
     open_list, manager_ok = browsers.discover(CONFIG)
+    heartbeat(manager_ok, len(open_list))
     for item in open_list:
         row = dict(item)
         try:
@@ -394,11 +420,15 @@ def report_accounts(found: list[dict], browser_manager_ok: bool = True, open_bro
             item["adds_cap"] = limits.get("cap")
             item["next_add_at"] = int(limits["next_at"]) if limits.get("next_at") else None
         report.append(item)
+    open_count = len(found) if open_browsers is None else int(open_browsers)
+    with LOCK:
+        STATE["browser_manager_ok"] = bool(browser_manager_ok)
+        STATE["open_browsers"] = open_count
     payload = {
         "desk_id": desk_id(),
         "vps": current_vps(),
         "browser_manager_ok": bool(browser_manager_ok),
-        "open_browsers": len(found) if open_browsers is None else int(open_browsers),
+        "open_browsers": open_count,
         "accounts": report,
     }
     code, body = snaps("/api/tg-desk/accounts", payload)
@@ -671,6 +701,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> None:
     load_leads()
+    threading.Thread(target=heartbeat_loop, daemon=True).start()
     threading.Thread(target=loop, daemon=True).start()
     port = int(CONFIG.get("port") or 8765)
     print(f"Telegram desk on http://127.0.0.1:{port}")
