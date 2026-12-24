@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import multiprocessing
 import random
@@ -52,7 +53,8 @@ STATE = {
     "browser_manager_ok": True,
     "open_browsers": 0,
 }
-LOCK = threading.Lock()
+# Lock order: never take LOCK, or call 21snaps, while holding LIMITS_LOCK.
+LOCK = threading.RLock()
 SCAN_LOCK = threading.Lock()
 LIMITS_LOCK = threading.Lock()
 REPORT_LOCK = threading.Lock()
@@ -191,6 +193,8 @@ def snaps(path: str, payload: dict | None = None, timeout: int = 70):
         return exc.code, read_json(exc.read().decode())
     except urllib.error.URLError as exc:
         return 0, {"reason": str(exc.reason)[:180]}
+    except (OSError, http.client.HTTPException) as exc:
+        return 0, {"reason": (str(exc) or type(exc).__name__)[:180]}
 
 
 def read_json(body: str) -> dict:
@@ -285,6 +289,16 @@ def save_leads(leads: list[dict]) -> None:
         STATE["leads"] = leads
 
 
+FALLBACK_SETTINGS = {
+    "daily_min": 8,
+    "daily_max": 15,
+    "interval_min": 180,
+    "interval_max": 420,
+    "model_id": 428,
+    "preset_id": 3817,
+}
+
+
 def settings() -> dict:
     global LAST_SETTINGS_STATE
     code, body = snaps("/api/tg-desk/settings")
@@ -297,18 +311,15 @@ def settings() -> dict:
     if state != LAST_SETTINGS_STATE:
         LAST_SETTINGS_STATE = state
         note(f"21snaps settings pull failed (HTTP {code})" + (f": {reason}" if reason else "") + ". Using saved settings.")
-    fallback = {
-        "daily_min": 8,
-        "daily_max": 15,
-        "interval_min": 180,
-        "interval_max": 420,
-        "model_id": 428,
-        "preset_id": 3817,
-    }
     with LOCK:
         if not STATE["settings"]:
-            STATE["settings"] = fallback
+            STATE["settings"] = dict(FALLBACK_SETTINGS)
         return STATE["settings"]
+
+
+def saved_settings() -> dict:
+    """Last pulled settings. No network and no lock, so it is safe under LIMITS_LOCK."""
+    return STATE.get("settings") or FALLBACK_SETTINGS
 
 
 def apply_checkpoints(rows: list) -> None:
@@ -327,7 +338,17 @@ def apply_checkpoints(rows: list) -> None:
         next_at = row.get("next_add_unix") or 0
         if conf is None:
             conf = settings()
+        server_next = float(next_at) if next_at else 0
+        server_hold = str(row.get("hold_reason") or "").upper()
+        if server_hold not in {"PEER_FLOOD", "FLOOD_WAIT"} or server_next <= time.time():
+            server_hold = ""
         with LIMITS_LOCK:
+            # A reply sent before a new pause must not shorten that pause.
+            local = ACCOUNT_LIMITS.get(username) or {}
+            local_next = float(local.get("next_at") or 0)
+            if local_next > time.time() and local_next > server_next:
+                server_next = local_next
+                server_hold = str(local.get("hold") or "") or server_hold
             ACCOUNT_LIMITS[username] = {
                 "day": today,
                 "adds": int(row.get("adds_today") or 0) if same_day else 0,
@@ -336,8 +357,8 @@ def apply_checkpoints(rows: list) -> None:
                 "daily_max": int(row.get("daily_max") if row.get("daily_max") is not None else conf["daily_max"]),
                 "interval_min": int(row.get("interval_min") or conf["interval_min"]),
                 "interval_max": int(row.get("interval_max") or conf["interval_max"]),
-                "next_at": float(next_at) if next_at else 0,
-                "hold": str(row.get("hold_reason") or "").upper() if str(row.get("hold_reason") or "").upper() in {"PEER_FLOOD", "FLOOD_WAIT"} and float(next_at or 0) > time.time() else "",
+                "next_at": server_next,
+                "hold": server_hold,
             }
 
 
@@ -362,7 +383,7 @@ def cap_from_row(row: dict, conf: dict, cap) -> int:
 
 
 def fresh_limits(username: str) -> dict:
-    conf = settings()
+    conf = saved_settings()
     current = ACCOUNT_LIMITS.get(username) or {}
     daily_max = int(current.get("daily_max") if current.get("daily_max") is not None else conf["daily_max"])
     daily_min = int(current.get("daily_min") if current.get("daily_min") is not None else conf["daily_min"])
@@ -446,8 +467,8 @@ def mark_account(username: str, counted: bool, cooldown: bool = True) -> None:
         if counted:
             limits["adds"] += 1
         if cooldown:
-            wait_min = int(limits.get("interval_min") or settings()["interval_min"])
-            wait_max = int(limits.get("interval_max") or settings()["interval_max"])
+            wait_min = int(limits.get("interval_min") or saved_settings()["interval_min"])
+            wait_max = int(limits.get("interval_max") or saved_settings()["interval_max"])
             if wait_max < wait_min:
                 wait_max = wait_min
             limits["next_at"] = time.time() + random.randint(wait_min, wait_max)
@@ -780,7 +801,7 @@ def next_hardcoded_lead(leads: list[dict]) -> dict | None:
 
 def process_account(row: dict) -> None:
     account = account_key(row)
-    if not account or not STATE["running"]:
+    if not account or not STATE["running"] or allow_account(account):
         return
     leads = load_leads()
     if STATE["lead_source"] == "snaps":
@@ -843,6 +864,7 @@ def process_account(row: dict) -> None:
 
         time.sleep(random.randint(5, 12))
         set_activity(account, "Writing opener for " + target_label)
+        note(f"{label} found {target_label}, writing opener")
         publish_accounts()
         opener_code, opener = snaps("/api/tg-desk/opener", {
             "account": account,
@@ -850,6 +872,10 @@ def process_account(row: dict) -> None:
             "name": target.get("name") or "",
             "user_id": target.get("user_id") or "",
         }, timeout=50)
+        if opener_code == 0:
+            wait_account(account, random.randint(25, 50))
+            note(f"21snaps did not answer with an opener for {target_label}. Keeping it processing and waiting before retry.", "error")
+            return
         if opener_code != 200 or not opener.get("ok"):
             reason = (opener or {}).get("error") or "Opener failed."
             finish_lead(leads, lead, lead_id, "failed", reason, "")
@@ -868,6 +894,7 @@ def process_account(row: dict) -> None:
             parts = [{"type": "text", "text": text}]
             time.sleep(random.randint(4, 11))
             set_activity(account, "Sending to " + target_label)
+            note(f"{label} sending to {target_label}")
             publish_accounts()
             run_browser_job({
                 "kind": "send",
@@ -970,8 +997,6 @@ def decorate_accounts(accounts: list) -> list[dict]:
         activity = str(row.get("activity") or ACTIVITY.get(username) or "")
         if hold and wait <= 0:
             hold = ""
-            if username and username in ACCOUNT_LIMITS:
-                ACCOUNT_LIMITS[username]["hold"] = ""
         cap = int(limits.get("cap") or 0)
         adds = int(limits.get("adds") or 0)
         item["adds_today"] = adds
@@ -1065,8 +1090,9 @@ class Handler(BaseHTTPRequestHandler):
             load_leads()
             with LOCK:
                 payload_state = dict(STATE)
-                payload_state["accounts"] = decorate_accounts(STATE.get("accounts") or [])
-                payload = json.dumps(payload_state).encode()
+                accounts = [dict(row) for row in (STATE.get("accounts") or []) if isinstance(row, dict)]
+            payload_state["accounts"] = decorate_accounts(accounts)
+            payload = json.dumps(payload_state).encode()
             self._send(200, payload, "application/json")
             return
         page = (ROOT / "web" / "index.html").read_bytes()
