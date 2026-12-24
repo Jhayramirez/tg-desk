@@ -17,7 +17,7 @@ The desk claims waiting leads from the 21snaps dashboard. A lead can have a user
 1. Open AdsPower and leave the Telegram profiles open.
 2. Double-click `run.bat`.
 
-`run.bat` finds a real Python install, and if Windows only has the Microsoft Store shortcut it installs Python automatically. Then it installs what the desk needs and starts it. It does not open a browser. Open http://127.0.0.1:8765 yourself if you want the local desk page. The local table shows each profile's wait, PEER_FLOOD pause, and resume time.
+`run.bat` finds a real Python install, and if Windows only has the Microsoft Store shortcut it installs Python automatically. Then it installs what the desk needs and starts it. It does not open a browser. Open http://127.0.0.1:8765 yourself if you want the local desk page. The local table shows each profile's wait, PEER_FLOOD pause, and resume time. Each row has an Include checkbox. Uncheck it to keep that Telegram open but skip it when the desk pulls leads.
 
 The account cards show up on the 21snaps dashboard.
 

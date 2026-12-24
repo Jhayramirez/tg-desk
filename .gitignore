@@ -2,5 +2,6 @@ __pycache__/
 *.pyc
 leads.json
 desk_id.txt
+excluded.json
 .venv/
 venv/

@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parent
 CONFIG = json.loads((ROOT / "config.json").read_text())
 LEADS_PATH = ROOT / "leads.json"
 DESK_ID_PATH = ROOT / "desk_id.txt"
+EXCLUDED_PATH = ROOT / "excluded.json"
 
 
 def desk_id() -> str:
@@ -250,6 +251,40 @@ def fresh_limits(username: str) -> dict:
     }
 
 
+def load_excluded() -> set[str]:
+    if not EXCLUDED_PATH.exists():
+        return set()
+    try:
+        saved = json.loads(EXCLUDED_PATH.read_text())
+    except json.JSONDecodeError:
+        return set()
+    if not isinstance(saved, list):
+        return set()
+    return {str(item).strip() for item in saved if str(item).strip()}
+
+
+def save_excluded(keys: set[str]) -> None:
+    EXCLUDED_PATH.write_text(json.dumps(sorted(keys), indent=2) + "\n")
+
+
+def is_excluded(account: str) -> bool:
+    return bool(account) and account in load_excluded()
+
+
+def set_account_included(account: str, included: bool) -> None:
+    account = str(account or "").strip()
+    if not account:
+        return
+    keys = load_excluded()
+    if included:
+        keys.discard(account)
+        note(account + " is included again.")
+    else:
+        keys.add(account)
+        note(account + " is excluded from pulling.")
+    save_excluded(keys)
+
+
 def allow_account(username: str) -> str:
     today = date.today().isoformat()
     limits = ACCOUNT_LIMITS.get(username)
@@ -377,6 +412,8 @@ def work_once() -> None:
         account = account_key(row)
         if row.get("status") != "ok" or not account:
             continue
+        if is_excluded(account):
+            continue
         if allow_account(account):
             continue
 
@@ -474,7 +511,12 @@ def decorate_accounts(accounts: list) -> list[dict]:
         item["adds_cap"] = cap
         item["resume_unix"] = int(next_at) if next_at and wait > 0 else None
         item["wait_seconds"] = wait
-        if hold == "PEER_FLOOD" and wait > 0:
+        item["included"] = not is_excluded(username)
+        item["account_key"] = username
+        if not item["included"]:
+            item["wait_state"] = "blocked"
+            item["wait_label"] = "Excluded"
+        elif hold == "PEER_FLOOD" and wait > 0:
             item["wait_state"] = "peer_flood"
             item["wait_label"] = "PEER_FLOOD pause"
         elif cap > 0 and adds >= cap:
@@ -561,6 +603,8 @@ class Handler(BaseHTTPRequestHandler):
             scan()
         elif self.path == "/api/vps":
             save_vps(body.get("vps") or "")
+        elif self.path == "/api/include":
+            set_account_included(str(body.get("account") or ""), bool(body.get("included")))
         self._send(200, b'{"ok":true}', "application/json")
 
 

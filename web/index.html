@@ -27,6 +27,7 @@
         .resume { color: #c5cdd8; font-variant-numeric: tabular-nums; }
         pre { white-space: pre-wrap; color: #c5cdd8; }
         label { color: #c5cdd8; display: block; margin: 12px 0 6px; }
+        td label { display: inline-flex; align-items: center; gap: 6px; margin: 0; white-space: nowrap; }
         input[type="text"] {
             width: min(420px, 100%); background: #1b2030; color: #fff; border: 1px solid #2a3140;
             border-radius: 8px; padding: 8px 10px; margin-right: 8px;
@@ -53,7 +54,7 @@
     </p>
     <p id="mode"></p>
     <table>
-        <thead><tr><th>VPS</th><th>Browser</th><th>Profile</th><th>Telegram</th><th>Name</th><th>Phone</th><th>Adds</th><th>Wait</th><th>Resume</th><th>Status</th></tr></thead>
+        <thead><tr><th>Use</th><th>VPS</th><th>Browser</th><th>Profile</th><th>Telegram</th><th>Name</th><th>Phone</th><th>Adds</th><th>Wait</th><th>Resume</th><th>Status</th></tr></thead>
         <tbody id="rows"></tbody>
     </table>
     <h2>Log</h2>
@@ -111,6 +112,7 @@ async function refresh() {
     runState.querySelector('span').textContent = running ? 'Running' : 'Stopped';
     document.getElementById('mode').textContent = (running ? 'Worker is running.' : 'Worker is stopped.') + ' Pulling usernames from 21snaps and sending opener text and photos inside the open Telegram.';
     document.getElementById('rows').innerHTML = (state.accounts || []).map(row => `<tr>
+        <td><label><input type="checkbox" data-account="${esc(row.account_key || '')}" ${row.included === false ? '' : 'checked'} ${row.account_key ? '' : 'disabled'}> Include</label></td>
         <td>${esc(vps || 'UNKNOWN')}</td>
         <td>${esc(row.browser || '')}</td>
         <td>${esc(row.profile || '')}</td>
@@ -121,7 +123,13 @@ async function refresh() {
         <td><span class="pill ${esc(row.wait_state || 'blocked')}">${esc(row.wait_label || '—')}</span></td>
         <td class="resume" data-resume="${Number(row.resume_unix || 0)}">${esc(resumeLabel(row))}</td>
         <td class="${row.status === 'ok' ? 'ok' : 'bad'}">${esc(row.status || '')}${row.detail ? ' · ' + esc(row.detail) : ''}</td>
-    </tr>`).join('') || '<tr><td colspan="10">No open AdsPower or Linken browser answered.</td></tr>';
+    </tr>`).join('') || '<tr><td colspan="11">No open AdsPower or Linken browser answered.</td></tr>';
+    document.querySelectorAll('input[data-account]').forEach(box => {
+        box.addEventListener('change', async () => {
+            if (!box.dataset.account) return;
+            await post('/api/include', { account: box.dataset.account, included: box.checked });
+        });
+    });
     document.getElementById('log').textContent = (state.log || []).join('\n');
 }
 refresh();
