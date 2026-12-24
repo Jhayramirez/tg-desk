@@ -18,6 +18,7 @@ if not defined PYEXE (
 )
 
 echo Using Python: %PYEXE% %PYARGS%
+call :prepare_portable
 echo Installing the Telegram desk...
 call :py -m pip install --upgrade pip
 if errorlevel 1 goto fail
@@ -124,11 +125,16 @@ if exist "%PYDIR%" rmdir /s /q "%PYDIR%"
 mkdir "%PYDIR%" >nul 2>&1
 powershell -NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath '%PYZIP%' -DestinationPath '%PYDIR%' -Force"
 if not exist "%PYDIR%\python.exe" goto :eof
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$pth = Get-ChildItem -LiteralPath '%PYDIR%' -Filter 'python*._pth' | Select-Object -First 1; if (-not $pth) { exit 1 }; $lines = @(Get-Content -LiteralPath $pth.FullName); $lines = $lines | ForEach-Object { if ($_ -match '^\s*#\s*import site\s*$') { 'import site' } else { $_ } }; if ($lines -notcontains 'Lib\site-packages') { $lines += 'Lib\site-packages' }; if ($lines -notcontains 'import site') { $lines += 'import site' }; Set-Content -LiteralPath $pth.FullName -Value $lines"
+call :prepare_portable
 if errorlevel 1 goto :eof
 call :download "https://bootstrap.pypa.io/get-pip.py" "%GETPIP%"
 if not exist "%GETPIP%" goto :eof
 "%PYDIR%\python.exe" "%GETPIP%" --no-warn-script-location
+goto :eof
+
+:prepare_portable
+if not exist "%~dp0.python\python.exe" goto :eof
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$pth = Get-ChildItem -LiteralPath '%~dp0.python' -Filter 'python*._pth' | Select-Object -First 1; if (-not $pth) { exit 1 }; $lines = @(Get-Content -LiteralPath $pth.FullName); $lines = $lines | ForEach-Object { if ($_ -match '^\s*#\s*import site\s*$') { 'import site' } else { $_ } }; foreach ($need in @('Lib\site-packages','..','import site')) { if ($lines -notcontains $need) { $lines += $need } }; Set-Content -LiteralPath $pth.FullName -Value $lines"
 goto :eof
 
 :download
