@@ -8,6 +8,7 @@ import multiprocessing
 import random
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 import uuid
@@ -58,6 +59,8 @@ REPORT_LOCK = threading.Lock()
 ACCOUNT_LIMITS: dict[str, dict] = {}
 ACTIVITY: dict[str, str] = {}
 BUSY_ENDPOINTS: set[str] = set()
+LOG_QUEUE: list[dict] = []
+LOG_LOCK = threading.Lock()
 CHECKPOINTS_READY = False
 LAST_PUSH_STATE = ""
 LAST_SETTINGS_STATE = ""
@@ -68,9 +71,99 @@ ENDPOINT_LOCKS: dict[str, threading.Lock] = {}
 ENDPOINT_LOCKS_GUARD = threading.Lock()
 
 
-def note(text: str) -> None:
+def log_level(text: str) -> str:
+    blob = str(text or "").lower()
+    if any(word in blob for word in ("fail", "error", "timed out", "timeout", "traceback", "exception", "crash")):
+        return "error"
+    return "info"
+
+
+def redact_log(text: str) -> str:
+    line = " ".join(str(text or "").split())
+    secret = str(CONFIG.get("secret") or "")
+    if secret:
+        line = line.replace(secret, "[hidden]")
+    return line[:500]
+
+
+def note(text: str, level: str | None = None) -> None:
+    clean = redact_log(text)
+    if not clean:
+        return
+    stamp = time.strftime("%H:%M:%S")
     with LOCK:
-        STATE["log"] = ([time.strftime("%H:%M:%S") + "  " + text] + STATE["log"])[:80]
+        STATE["log"] = ([stamp + "  " + clean] + STATE["log"])[:80]
+    with LOG_LOCK:
+        LOG_QUEUE.append({
+            "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "level": level or log_level(clean),
+            "text": stamp + "  " + clean,
+        })
+        del LOG_QUEUE[:-200]
+
+
+def flush_logs() -> None:
+    with LOG_LOCK:
+        batch = LOG_QUEUE[:80]
+        del LOG_QUEUE[:len(batch)]
+    if not batch:
+        return
+    code, _body = snaps("/api/tg-desk/logs", {
+        "desk_id": desk_id(),
+        "vps": current_vps(),
+        "lines": batch,
+    }, timeout=15)
+    if code != 200:
+        with LOG_LOCK:
+            LOG_QUEUE[:0] = batch
+            del LOG_QUEUE[:-200]
+
+
+def log_loop() -> None:
+    while True:
+        try:
+            flush_logs()
+        except Exception:
+            pass
+        time.sleep(1)
+
+
+class LogTee:
+    def __init__(self, stream, level: str):
+        self.stream = stream
+        self.level = level
+
+    def write(self, data) -> int:
+        text = str(data or "")
+        try:
+            self.stream.write(text)
+        except Exception:
+            pass
+        for line in text.splitlines():
+            if line.strip():
+                note(line, self.level)
+        return len(text)
+
+    def flush(self) -> None:
+        try:
+            self.stream.flush()
+        except Exception:
+            pass
+
+
+def install_log_capture() -> None:
+    sys.stdout = LogTee(sys.stdout, "info")
+    sys.stderr = LogTee(sys.stderr, "error")
+
+    def crash(exc_type, exc, tb) -> None:
+        note("".join(traceback.format_exception(exc_type, exc, tb))[:500], "error")
+        sys.__excepthook__(exc_type, exc, tb)
+
+    def thread_crash(args) -> None:
+        note("".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))[:500], "error")
+
+    sys.excepthook = crash
+    threading.excepthook = thread_crash
 
 
 def snaps(path: str, payload: dict | None = None, timeout: int = 70):
@@ -1001,9 +1094,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    install_log_capture()
+    note("Desk starting.")
     load_leads()
     pull_checkpoints()
     start_browser_pool()
+    threading.Thread(target=log_loop, daemon=True).start()
     threading.Thread(target=heartbeat_loop, daemon=True).start()
     threading.Thread(target=scan_loop, daemon=True).start()
     threading.Thread(target=loop, daemon=True).start()
