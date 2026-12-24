@@ -51,6 +51,7 @@ STATE = {
 LOCK = threading.Lock()
 SCAN_LOCK = threading.Lock()
 ACCOUNT_LIMITS: dict[str, dict] = {}
+CHECKPOINTS_READY = False
 LAST_PUSH_STATE = ""
 LAST_SETTINGS_STATE = ""
 
@@ -207,6 +208,7 @@ def settings() -> dict:
 
 def apply_checkpoints(rows: list) -> None:
     today = date.today().isoformat()
+    utc_today = time.strftime("%Y-%m-%d", time.gmtime())
     for row in rows or []:
         if not isinstance(row, dict):
             continue
@@ -214,15 +216,14 @@ def apply_checkpoints(rows: list) -> None:
         if not username:
             continue
         day = str(row.get("adds_on") or "")[:10] or today
-        if day != today:
-            continue
+        same_day = day in {today, utc_today}
         cap = row.get("adds_cap")
         next_at = row.get("next_add_unix") or 0
         conf = settings()
         ACCOUNT_LIMITS[username] = {
             "day": today,
-            "adds": int(row.get("adds_today") or 0),
-            "cap": cap_from_row(row, conf, cap),
+            "adds": int(row.get("adds_today") or 0) if same_day else 0,
+            "cap": cap_from_row(row, conf, cap if same_day else None),
             "daily_min": int(row.get("daily_min") if row.get("daily_min") is not None else conf["daily_min"]),
             "daily_max": int(row.get("daily_max") if row.get("daily_max") is not None else conf["daily_max"]),
             "interval_min": int(row.get("interval_min") or conf["interval_min"]),
@@ -230,6 +231,16 @@ def apply_checkpoints(rows: list) -> None:
             "next_at": float(next_at) if next_at else 0,
             "hold": str(row.get("hold_reason") or "").upper() if str(row.get("hold_reason") or "").upper() in {"PEER_FLOOD", "FLOOD_WAIT"} and float(next_at or 0) > time.time() else "",
         }
+
+
+def pull_checkpoints() -> bool:
+    global CHECKPOINTS_READY
+    code, body = snaps("/api/tg-desk/checkpoints?desk_id=" + desk_id())
+    if code != 200:
+        return CHECKPOINTS_READY
+    apply_checkpoints(body.get("checkpoints") or [])
+    CHECKPOINTS_READY = True
+    return True
 
 
 def cap_from_row(row: dict, conf: dict, cap) -> int:
@@ -296,8 +307,12 @@ def allow_account(username: str) -> str:
     today = date.today().isoformat()
     limits = ACCOUNT_LIMITS.get(username)
     if not limits or limits.get("day") != today:
-        limits = fresh_limits(username)
-        ACCOUNT_LIMITS[username] = limits
+        if not CHECKPOINTS_READY and not pull_checkpoints():
+            return "Waiting for the 21snaps wait checkpoint."
+        limits = ACCOUNT_LIMITS.get(username)
+        if not limits or limits.get("day") != today:
+            limits = fresh_limits(username)
+            ACCOUNT_LIMITS[username] = limits
     cap = int(limits.get("cap") or 0)
     if cap > 0 and limits["adds"] >= cap:
         return "Daily add cap reached."
@@ -372,6 +387,7 @@ def heartbeat_loop() -> None:
 
 def _scan() -> list[dict]:
     found = []
+    pull_checkpoints()
     open_list, manager_ok = browsers.discover(CONFIG)
     heartbeat(manager_ok, len(open_list))
     for item in open_list:
@@ -381,6 +397,8 @@ def _scan() -> list[dict]:
         except Exception as exc:
             row.update({"username": "", "status": "error", "detail": str(exc)[:180], "url": ""})
         found.append(row)
+        with LOCK:
+            STATE["accounts"] = list(found)
 
     report_accounts(found, browser_manager_ok=manager_ok, open_browsers=len(open_list))
 
@@ -589,6 +607,7 @@ def decorate_accounts(accounts: list) -> list[dict]:
         next_at = float(limits.get("next_at") or 0)
         wait = max(0, int(next_at - now)) if next_at else 0
         hold = str(limits.get("hold") or "")
+        waiting_checkpoint = bool(username) and not limits and not CHECKPOINTS_READY
         if hold and wait <= 0:
             hold = ""
             if username and username in ACCOUNT_LIMITS:
@@ -601,7 +620,10 @@ def decorate_accounts(accounts: list) -> list[dict]:
         item["wait_seconds"] = wait
         item["included"] = not is_excluded(username)
         item["account_key"] = username
-        if not item["included"]:
+        if waiting_checkpoint:
+            item["wait_state"] = "blocked"
+            item["wait_label"] = "Syncing wait"
+        elif not item["included"]:
             item["wait_state"] = "blocked"
             item["wait_label"] = "Excluded"
         elif hold == "PEER_FLOOD" and wait > 0:
@@ -701,6 +723,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> None:
     load_leads()
+    pull_checkpoints()
     threading.Thread(target=heartbeat_loop, daemon=True).start()
     threading.Thread(target=loop, daemon=True).start()
     port = int(CONFIG.get("port") or 8765)
