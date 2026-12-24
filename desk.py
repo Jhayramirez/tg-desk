@@ -22,6 +22,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import browsers
+import browser_worker
 import telegram
 CONFIG = json.loads((ROOT / "config.json").read_text())
 LEADS_PATH = ROOT / "leads.json"
@@ -61,6 +62,10 @@ CHECKPOINTS_READY = False
 LAST_PUSH_STATE = ""
 LAST_SETTINGS_STATE = ""
 SCAN_WORKERS = 6
+POOL_SIZE = 6
+BROWSER_POOL = None
+ENDPOINT_LOCKS: dict[str, threading.Lock] = {}
+ENDPOINT_LOCKS_GUARD = threading.Lock()
 
 
 def note(text: str) -> None:
@@ -68,7 +73,7 @@ def note(text: str) -> None:
         STATE["log"] = ([time.strftime("%H:%M:%S") + "  " + text] + STATE["log"])[:80]
 
 
-def snaps(path: str, payload: dict | None = None):
+def snaps(path: str, payload: dict | None = None, timeout: int = 70):
     url = CONFIG["snaps_url"].rstrip("/") + path
     data = None if payload is None else json.dumps(payload).encode()
     req = urllib.request.Request(
@@ -87,7 +92,7 @@ def snaps(path: str, payload: dict | None = None):
         method="GET" if payload is None else "POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=70) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status, read_json(resp.read().decode())
     except urllib.error.HTTPError as exc:
         return exc.code, read_json(exc.read().decode())
@@ -216,6 +221,7 @@ def settings() -> dict:
 def apply_checkpoints(rows: list) -> None:
     today = date.today().isoformat()
     utc_today = time.strftime("%Y-%m-%d", time.gmtime())
+    conf = None
     for row in rows or []:
         if not isinstance(row, dict):
             continue
@@ -226,7 +232,8 @@ def apply_checkpoints(rows: list) -> None:
         same_day = day in {today, utc_today}
         cap = row.get("adds_cap")
         next_at = row.get("next_add_unix") or 0
-        conf = settings()
+        if conf is None:
+            conf = settings()
         with LIMITS_LOCK:
             ACCOUNT_LIMITS[username] = {
                 "day": today,
@@ -420,39 +427,9 @@ def heartbeat_loop() -> None:
         time.sleep(15)
 
 
-def browser_job_entry(payload: dict, queue) -> None:
-    try:
-        queue.put(execute_browser_job(payload))
-    except Exception as exc:
-        queue.put({"ok": False, "error": "error", "detail": str(exc)[:180]})
-
-
-def execute_browser_job(payload: dict) -> dict:
-    kind = str(payload.get("kind") or "")
-    endpoint = str(payload.get("endpoint") or "")
-    lead = payload.get("lead") or {}
-    try:
-        if kind == "inspect":
-            return {"ok": True, "data": telegram.inspect(endpoint)}
-        if kind == "resolve":
-            return {"ok": True, "data": telegram.resolve_username(endpoint, lead)}
-        if kind == "send":
-            telegram.send_opener(endpoint, lead, payload.get("messages") or [], payload.get("parts") or [])
-            return {"ok": True, "data": {}}
-        return {"ok": False, "error": "error", "detail": "Unknown browser job."}
-    except telegram.UserNotFound as exc:
-        return {"ok": False, "error": "not_found", "detail": str(exc)[:180]}
-    except telegram.WorkerNotReady as exc:
-        return {"ok": False, "error": "worker", "detail": str(exc)[:180]}
-    except telegram.FloodWait as exc:
-        return {"ok": False, "error": "flood_wait", "detail": str(exc)[:180], "seconds": int(exc.seconds)}
-    except telegram.PeerFlood as exc:
-        return {"ok": False, "error": "peer_flood", "detail": str(exc)[:180]}
-    except Exception as exc:
-        return {"ok": False, "error": "error", "detail": str(exc)[:180]}
-
-
 def stop_browser_job(proc) -> None:
+    if proc is None:
+        return
     if not proc.is_alive():
         proc.join(1)
         return
@@ -463,28 +440,96 @@ def stop_browser_job(proc) -> None:
         proc.join(2)
 
 
-def run_browser_job(payload: dict, timeout: int = 90) -> dict:
-    ctx = multiprocessing.get_context("spawn")
-    queue = ctx.Queue()
-    proc = ctx.Process(target=browser_job_entry, args=(payload, queue))
-    proc.start()
-    result = None
-    deadline = time.time() + max(1, int(timeout))
-    while result is None and time.time() < deadline:
+def endpoint_lock(endpoint: str) -> threading.Lock:
+    key = str(endpoint or "")
+    with ENDPOINT_LOCKS_GUARD:
+        lock = ENDPOINT_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            ENDPOINT_LOCKS[key] = lock
+        return lock
+
+
+class BrowserPool:
+    def __init__(self, size: int = POOL_SIZE):
+        self.size = max(1, int(size))
+        self.ctx = multiprocessing.get_context("spawn")
+        self.workers: list[dict] = []
+        self.idle: list[dict] = []
+        self.guard = threading.Lock()
+        self.ready = threading.Condition(self.guard)
+
+    def start(self) -> None:
+        with self.guard:
+            if self.workers:
+                return
+            for _ in range(self.size):
+                worker = self._spawn_worker()
+                self.workers.append(worker)
+                self.idle.append(worker)
+
+    def _spawn_worker(self) -> dict:
+        jobs = self.ctx.Queue()
+        results = self.ctx.Queue()
+        proc = self.ctx.Process(target=browser_worker.worker_loop, args=(jobs, results), daemon=True)
+        proc.start()
+        return {"proc": proc, "jobs": jobs, "results": results}
+
+    def _replace_worker(self, worker: dict) -> dict:
+        stop_browser_job(worker.get("proc"))
+        fresh = self._spawn_worker()
+        worker.update(fresh)
+        return worker
+
+    def _acquire(self, timeout: int) -> dict:
+        deadline = time.time() + max(1, int(timeout))
+        with self.ready:
+            while not self.idle:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    raise TimeoutError("Browser action timed out.")
+                self.ready.wait(min(0.25, remaining))
+            return self.idle.pop()
+
+    def _release(self, worker: dict) -> None:
+        with self.ready:
+            if worker not in self.idle:
+                self.idle.append(worker)
+            self.ready.notify()
+
+    def run(self, payload: dict, timeout: int = 90) -> dict:
+        worker = self._acquire(max(30, int(timeout)))
+        job_id = uuid.uuid4().hex
         try:
-            result = queue.get(timeout=0.25)
-        except Exception:
-            if proc.is_alive():
-                continue
-            try:
-                result = queue.get(timeout=1)
-            except Exception as exc:
-                stop_browser_job(proc)
-                raise RuntimeError("Browser action ended without a result.") from exc
-    if result is None:
-        stop_browser_job(proc)
-        raise TimeoutError("Browser action timed out.")
-    stop_browser_job(proc)
+            if not worker["proc"].is_alive():
+                self._replace_worker(worker)
+            worker["jobs"].put((job_id, payload))
+            deadline = time.time() + max(1, int(timeout))
+            while time.time() < deadline:
+                try:
+                    got_id, result = worker["results"].get(timeout=0.25)
+                except Exception:
+                    if worker["proc"].is_alive():
+                        continue
+                    self._replace_worker(worker)
+                    raise RuntimeError("Browser action ended without a result.")
+                if got_id != job_id:
+                    continue
+                return result if isinstance(result, dict) else {"ok": False, "error": "error", "detail": "Browser action failed."}
+            self._replace_worker(worker)
+            raise TimeoutError("Browser action timed out.")
+        finally:
+            self._release(worker)
+
+
+def start_browser_pool() -> None:
+    global BROWSER_POOL
+    if BROWSER_POOL is None:
+        BROWSER_POOL = BrowserPool(POOL_SIZE)
+    BROWSER_POOL.start()
+
+
+def unwrap_browser_result(result: dict) -> dict:
     if result.get("ok"):
         return result.get("data") or {}
     kind = str(result.get("error") or "")
@@ -498,6 +543,14 @@ def run_browser_job(payload: dict, timeout: int = 90) -> dict:
     if kind == "peer_flood":
         raise telegram.PeerFlood(detail)
     raise RuntimeError(detail)
+
+
+def run_browser_job(payload: dict, timeout: int = 90) -> dict:
+    start_browser_pool()
+    endpoint = str(payload.get("endpoint") or "")
+    with endpoint_lock(endpoint):
+        result = BROWSER_POOL.run(payload, timeout=timeout)
+    return unwrap_browser_result(result)
 
 
 def set_endpoint_busy(endpoint: str, busy: bool) -> None:
@@ -703,7 +756,7 @@ def process_account(row: dict) -> None:
             "username": target.get("username") or "",
             "name": target.get("name") or "",
             "user_id": target.get("user_id") or "",
-        })
+        }, timeout=50)
         if opener_code != 200 or not opener.get("ok"):
             reason = (opener or {}).get("error") or "Opener failed."
             finish_lead(leads, lead, lead_id, "failed", reason, "")
@@ -796,8 +849,9 @@ def work_once() -> None:
         ready.append(row)
     if not ready:
         return
-    note(f"Starting {len(ready)} ready account(s) together.")
-    with ThreadPoolExecutor(max_workers=len(ready)) as pool:
+    workers = min(POOL_SIZE, len(ready))
+    note(f"Starting {len(ready)} ready account(s), {workers} at a time.")
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [pool.submit(process_account, row) for row in ready]
         for fut in as_completed(futures):
             try:
@@ -880,7 +934,7 @@ def scan_loop() -> None:
             scan()
         except Exception as exc:
             note(str(exc)[:180])
-        time.sleep(8)
+        time.sleep(20 if STATE["running"] else 8)
 
 
 def loop() -> None:
@@ -949,6 +1003,7 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     load_leads()
     pull_checkpoints()
+    start_browser_pool()
     threading.Thread(target=heartbeat_loop, daemon=True).start()
     threading.Thread(target=scan_loop, daemon=True).start()
     threading.Thread(target=loop, daemon=True).start()
