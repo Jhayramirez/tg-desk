@@ -38,7 +38,7 @@
 <body>
 <main>
     <h1>Telegram desk</h1>
-    <p>Leave AdsPower or Linken open with Telegram Web. The desk reads each open account and sends opener text and photos inside that Telegram, without searching or switching the chat.</p>
+    <p>Leave AdsPower or Linken open with Telegram Web. The desk reads each open account, looks the person up, then sends one unique text opener inside that Telegram.</p>
     <div class="vps">
         <label for="vps">VPS name</label>
         <p>Default is UNKNOWN. When you save a VPS later, for example 127.0.0.1:7777, the same Telegram cards update. They are not added again.</p>
@@ -110,7 +110,7 @@ async function refresh() {
     const runState = document.getElementById('run-state');
     runState.className = 'run-state ' + (running ? 'on' : 'off');
     runState.querySelector('span').textContent = running ? 'Running' : 'Stopped';
-    document.getElementById('mode').textContent = (running ? 'Worker is running.' : 'Worker is stopped.') + ' Pulling usernames from 21snaps and sending opener text and photos inside the open Telegram.';
+    document.getElementById('mode').textContent = (running ? 'Worker is running.' : 'Worker is stopped.') + ' Pulling usernames from 21snaps, looking each person up, then sending one unique text opener. A miss waits before the next search.';
     document.getElementById('rows').innerHTML = (state.accounts || []).map(row => `<tr>
         <td><label><input type="checkbox" data-account="${esc(row.account_key || '')}" ${row.included === false ? '' : 'checked'} ${row.account_key ? '' : 'disabled'}> Include</label></td>
         <td>${esc(vps || 'UNKNOWN')}</td>

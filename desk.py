@@ -221,7 +221,7 @@ def apply_checkpoints(rows: list) -> None:
             "interval_min": int(row.get("interval_min") or conf["interval_min"]),
             "interval_max": int(row.get("interval_max") or conf["interval_max"]),
             "next_at": float(next_at) if next_at else 0,
-            "hold": "PEER_FLOOD" if str(row.get("hold_reason") or "").upper() == "PEER_FLOOD" and float(next_at or 0) > time.time() else "",
+            "hold": str(row.get("hold_reason") or "").upper() if str(row.get("hold_reason") or "").upper() in {"PEER_FLOOD", "FLOOD_WAIT"} and float(next_at or 0) > time.time() else "",
         }
 
 
@@ -315,11 +315,17 @@ def mark_account(username: str, counted: bool, cooldown: bool = True) -> None:
         limits["hold"] = ""
 
 
-def pause_account(username: str, seconds: int = 3600) -> None:
+def wait_account(username: str, seconds: int) -> None:
     limits = ACCOUNT_LIMITS.setdefault(username, fresh_limits(username))
-    limits["next_at"] = time.time() + max(60, int(seconds))
-    limits["hold"] = "PEER_FLOOD"
-    snaps("/api/tg-desk/pause", {"account": username, "seconds": max(60, int(seconds)), "reason": "PEER_FLOOD"})
+    limits["next_at"] = time.time() + max(15, int(seconds))
+    limits["hold"] = ""
+
+
+def pause_account(username: str, seconds: int = 3600, reason: str = "PEER_FLOOD") -> None:
+    limits = ACCOUNT_LIMITS.setdefault(username, fresh_limits(username))
+    limits["next_at"] = time.time() + max(30, int(seconds))
+    limits["hold"] = reason
+    snaps("/api/tg-desk/pause", {"account": username, "seconds": max(30, int(seconds)), "reason": reason})
 
 
 def scan() -> list[dict]:
@@ -408,6 +414,7 @@ def next_hardcoded_lead(leads: list[dict]) -> dict | None:
 def work_once() -> None:
     accounts = scan()
     leads = load_leads()
+    random.shuffle(accounts)
     for row in accounts:
         account = account_key(row)
         if row.get("status") != "ok" or not account:
@@ -417,76 +424,115 @@ def work_once() -> None:
         if allow_account(account):
             continue
 
-        misses = 0
-        while misses < 12:
-            if STATE["lead_source"] == "snaps":
-                code, body = snaps("/api/tg-desk/claim", {"account": account})
-                lead = (body or {}).get("lead")
-                if code != 200 or not lead:
-                    break
-                target = lead
-                lead_id = lead["id"]
-            else:
-                lead = next_hardcoded_lead(leads)
-                if not lead:
-                    note("No hardcoded usernames waiting.")
-                    return
-                lead["status"] = "processing"
-                lead["claimed_by"] = account
-                save_leads(leads)
-                target = lead
-                lead_id = None
-
-            label = ("@" + row["username"]) if row.get("username") else (row.get("name") or account)
-            target_label = telegram.lead_label(target)
-            note(f"{label} working {target_label}")
-
-            opener_code, opener = snaps("/api/tg-desk/opener", {
-                "account": account,
-                "username": target.get("username") or "",
-                "name": target.get("name") or "",
-                "user_id": target.get("user_id") or "",
-            })
-            if opener_code != 200 or not opener.get("ok"):
-                reason = (opener or {}).get("error") or "Opener failed."
-                finish_lead(leads, lead, lead_id, "failed", reason, "")
-                mark_account(account, False, cooldown=False)
-                note(reason)
-                misses += 1
+        if STATE["lead_source"] == "snaps":
+            code, body = snaps("/api/tg-desk/claim", {"account": account})
+            lead = (body or {}).get("lead")
+            if code != 200 or not lead:
                 continue
-
-            try:
-                parts = telegram.prepare_parts(opener)
-                telegram.send_opener(row["endpoint"], target, opener.get("messages") or [], parts)
-            except telegram.UserNotFound:
-                finish_lead(leads, lead, lead_id, "not_found", "Telegram found no exact match for " + target_label + ".", "")
-                mark_account(account, False, cooldown=False)
-                note(f"{target_label} was not found.")
-                misses += 1
-                continue
-            except telegram.WorkerNotReady:
-                note(f"Telegram worker was not ready for {target_label}. Keeping it processing and retrying.")
+            target = lead
+            lead_id = lead["id"]
+        else:
+            lead = next_hardcoded_lead(leads)
+            if not lead:
+                note("No hardcoded usernames waiting.")
                 return
-            except telegram.PeerFlood:
+            lead["status"] = "processing"
+            lead["claimed_by"] = account
+            save_leads(leads)
+            target = lead
+            lead_id = None
+
+        label = ("@" + row["username"]) if row.get("username") else (row.get("name") or account)
+        target_label = telegram.lead_label(target)
+        note(f"{label} looking up {target_label}")
+        time.sleep(random.randint(3, 8))
+
+        try:
+            telegram.resolve_username(row["endpoint"], target)
+        except telegram.UserNotFound:
+            finish_lead(leads, lead, lead_id, "not_found", "Telegram found no exact match for " + target_label + ".", "")
+            wait_account(account, random.randint(90, 180))
+            note(f"{target_label} was not found. Cooling down before the next search.")
+            return
+        except telegram.WorkerNotReady:
+            wait_account(account, random.randint(25, 50))
+            note(f"Telegram worker was not ready for {target_label}. Keeping it processing and waiting before retry.")
+            return
+        except telegram.FloodWait as exc:
+            pause_account(account, max(60, int(exc.seconds) + random.randint(8, 25)), "FLOOD_WAIT")
+            note(f"Telegram asked {label} to wait after looking up {target_label}. Holding the lead.")
+            return
+        except telegram.PeerFlood:
+            pause_account(account, 3600)
+            note(f"PEER_FLOOD on {label}. Holding {target_label} and pausing for 1 hour.")
+            return
+        except Exception as exc:
+            finish_lead(leads, lead, lead_id, "failed", str(exc)[:180], "")
+            wait_account(account, random.randint(50, 120))
+            note(f"Lookup failed for {target_label}: {exc}")
+            return
+
+        time.sleep(random.randint(5, 12))
+        opener_code, opener = snaps("/api/tg-desk/opener", {
+            "account": account,
+            "username": target.get("username") or "",
+            "name": target.get("name") or "",
+            "user_id": target.get("user_id") or "",
+        })
+        if opener_code != 200 or not opener.get("ok"):
+            reason = (opener or {}).get("error") or "Opener failed."
+            finish_lead(leads, lead, lead_id, "failed", reason, "")
+            wait_account(account, random.randint(50, 120))
+            note(reason)
+            return
+
+        text = str(((opener.get("messages") or [""])[0]) or "").strip()
+        if not text:
+            finish_lead(leads, lead, lead_id, "failed", "Opener had no text.", "")
+            wait_account(account, random.randint(50, 120))
+            note("Opener had no text.")
+            return
+
+        try:
+            parts = [{"type": "text", "text": text}]
+            time.sleep(random.randint(4, 11))
+            telegram.send_opener(row["endpoint"], target, [text], parts)
+        except telegram.UserNotFound:
+            finish_lead(leads, lead, lead_id, "not_found", "Telegram found no exact match for " + target_label + ".", "")
+            wait_account(account, random.randint(90, 180))
+            note(f"{target_label} was not found. Cooling down before the next search.")
+            return
+        except telegram.WorkerNotReady:
+            wait_account(account, random.randint(25, 50))
+            note(f"Telegram worker was not ready for {target_label}. Keeping it processing and waiting before retry.")
+            return
+        except telegram.FloodWait as exc:
+            pause_account(account, max(60, int(exc.seconds) + random.randint(8, 25)), "FLOOD_WAIT")
+            note(f"Telegram asked {label} to wait. Holding {target_label}.")
+            return
+        except telegram.PeerFlood:
+            pause_account(account, 3600)
+            note(f"PEER_FLOOD on {label}. Holding {target_label} and pausing for 1 hour.")
+            return
+        except Exception as exc:
+            if "PEER_FLOOD" in str(exc).upper():
                 pause_account(account, 3600)
                 note(f"PEER_FLOOD on {label}. Holding {target_label} and pausing for 1 hour.")
                 return
-            except Exception as exc:
-                if "PEER_FLOOD" in str(exc).upper():
-                    pause_account(account, 3600)
-                    note(f"PEER_FLOOD on {label}. Holding {target_label} and pausing for 1 hour.")
-                    return
-                finish_lead(leads, lead, lead_id, "failed", str(exc)[:180], "")
-                mark_account(account, False, cooldown=False)
-                note(f"Send failed for {target_label}: {exc}")
-                misses += 1
-                continue
-
-            text = telegram.parts_text(parts)
-            finish_lead(leads, lead, lead_id, "done", "Opener sent.", text)
-            mark_account(account, True)
-            note(f"Sent opener to {target_label}")
+            if "FLOOD_WAIT" in str(exc).upper():
+                digits = "".join(ch for ch in str(exc) if ch.isdigit())
+                pause_account(account, max(60, int(digits) if digits else 60), "FLOOD_WAIT")
+                note(f"Telegram asked {label} to wait. Holding {target_label}.")
+                return
+            finish_lead(leads, lead, lead_id, "failed", str(exc)[:180], "")
+            wait_account(account, random.randint(50, 120))
+            note(f"Send failed for {target_label}: {exc}")
             return
+
+        finish_lead(leads, lead, lead_id, "done", "Opener sent.", text)
+        mark_account(account, True)
+        note(f"Sent opener to {target_label}")
+        return
 
 
 def decorate_accounts(accounts: list) -> list[dict]:
@@ -519,6 +565,9 @@ def decorate_accounts(accounts: list) -> list[dict]:
         elif hold == "PEER_FLOOD" and wait > 0:
             item["wait_state"] = "peer_flood"
             item["wait_label"] = "PEER_FLOOD pause"
+        elif hold == "FLOOD_WAIT" and wait > 0:
+            item["wait_state"] = "cooldown"
+            item["wait_label"] = "Telegram wait"
         elif cap > 0 and adds >= cap:
             item["wait_state"] = "capped"
             item["wait_label"] = "Daily cap reached"
@@ -554,7 +603,7 @@ def loop() -> None:
                 scan()
         except Exception as exc:
             note(str(exc)[:180])
-        time.sleep(8)
+        time.sleep(random.randint(11, 19))
 
 
 class Handler(BaseHTTPRequestHandler):
