@@ -452,22 +452,39 @@ def execute_browser_job(payload: dict) -> dict:
         return {"ok": False, "error": "error", "detail": str(exc)[:180]}
 
 
+def stop_browser_job(proc) -> None:
+    if not proc.is_alive():
+        proc.join(1)
+        return
+    proc.terminate()
+    proc.join(5)
+    if proc.is_alive():
+        proc.kill()
+        proc.join(2)
+
+
 def run_browser_job(payload: dict, timeout: int = 90) -> dict:
     ctx = multiprocessing.get_context("spawn")
     queue = ctx.Queue()
     proc = ctx.Process(target=browser_job_entry, args=(payload, queue))
     proc.start()
-    proc.join(timeout)
-    if proc.is_alive():
-        proc.terminate()
-        proc.join(5)
-        if proc.is_alive():
-            proc.kill()
+    result = None
+    deadline = time.time() + max(1, int(timeout))
+    while result is None and time.time() < deadline:
+        try:
+            result = queue.get(timeout=0.25)
+        except Exception:
+            if proc.is_alive():
+                continue
+            try:
+                result = queue.get(timeout=1)
+            except Exception as exc:
+                stop_browser_job(proc)
+                raise RuntimeError("Browser action ended without a result.") from exc
+    if result is None:
+        stop_browser_job(proc)
         raise TimeoutError("Browser action timed out.")
-    try:
-        result = queue.get(timeout=2)
-    except Exception as exc:
-        raise RuntimeError("Browser action ended without a result.") from exc
+    stop_browser_job(proc)
     if result.get("ok"):
         return result.get("data") or {}
     kind = str(result.get("error") or "")
@@ -504,7 +521,13 @@ def inspect_browser(item: dict) -> dict:
     try:
         row.update(run_browser_job({"kind": "inspect", "endpoint": endpoint}, timeout=45))
     except Exception as exc:
-        row.update({"username": "", "status": "error", "detail": str(exc)[:180], "url": ""})
+        if previous:
+            row.update(previous)
+        row.update({"status": "error", "detail": str(exc)[:180]})
+        if previous:
+            for key in ("username", "name", "phone", "user_id", "photo", "bio", "url", "endpoint", "browser", "profile"):
+                if previous.get(key):
+                    row[key] = previous[key]
     return row
 
 
@@ -935,4 +958,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     main()
