@@ -393,6 +393,15 @@ class PeerFlood(RuntimeError):
     pass
 
 
+class LeadSkipped(RuntimeError):
+    """A person who should not get an opener: a bot, a deleted account, or someone already messaged."""
+
+    def __init__(self, message: str, chatted: bool = False, country: str = ""):
+        super().__init__(message)
+        self.chatted = bool(chatted)
+        self.country = str(country or "")
+
+
 class FloodWait(RuntimeError):
     def __init__(self, message: str, seconds: int = 60):
         super().__init__(message)
@@ -465,7 +474,19 @@ async ({ username, userId, name, messages, parts, send, chatId }) => {
     else peerId = id;
   }
   if (peerId == null || peerId === '') return { ok: false, notFound: true, error: 'No exact match for ' + (clean ? '@' + clean : (wantId || wantName || 'lead')) };
-  if (!send) return { ok: true, chatId: String(peerId), accessHash: String((peer && peer.access_hash) || ''), kind };
+  if (!send) {
+    const label = clean ? '@' + clean : (wantId || wantName || 'lead');
+    const quick = (work) => Promise.race([Promise.resolve().then(work).catch(() => null), sleep(8000).then(() => null)]);
+    const user = typeof peer === 'object' ? peer : ((await quick(() => managers.appUsersManager.getUser(peerId))) || {});
+    const flags = user.pFlags || {};
+    if (flags.bot) return { ok: false, skip: true, error: label + ' is a bot.' };
+    if (flags.deleted) return { ok: false, skip: true, error: label + ' is a deleted account.' };
+    const past = managers.appMessagesManager.getHistory && await quick(() => managers.appMessagesManager.getHistory({ peerId, limit: 1 }));
+    if (past && Number(past.count) > 0) return { ok: false, skip: true, chatted: true, error: 'This account already has a chat with ' + label + '.' };
+    const full = managers.appProfileManager && await quick(() => managers.appProfileManager.getProfile(peerId));
+    const profile = { name: userNameOf(user), bio: String((full && full.about) || ''), country: String((full && full.settings && full.settings.phone_country) || '') };
+    return { ok: true, chatId: String(peerId), accessHash: String(user.access_hash || ''), kind, profile };
+  }
 
   const bytesOf = (data) => {
     const raw = atob(String(data || ''));
@@ -632,6 +653,7 @@ async ({ username, userId, name, messages, parts, send, chatId, accessHash }) =>
   };
   let resolved;
   let chat;
+  let person = null;
   const cachedId = String(chatId || '');
   const cachedHash = String(accessHash || '');
   if (send && cachedId && cachedHash) {
@@ -641,6 +663,7 @@ async ({ username, userId, name, messages, parts, send, chatId, accessHash }) =>
     try {
       resolved = await lookupUsername();
       chat = resolved && resolved.chat;
+      person = (resolved && resolved.user) || null;
     } catch (err) {
       const text = String(err && err.message || err || '');
       if (missing(text)) return { ok: false, notFound: true, error: 'No exact match for ' + label };
@@ -651,26 +674,43 @@ async ({ username, userId, name, messages, parts, send, chatId, accessHash }) =>
   if (!chat && !clean && wantId) {
     const users = await searchUsers(wantId);
     const match = users.find((user) => String(user.id) === wantId);
+    person = match || null;
     chat = await chatFromUser(match);
   }
   if (!chat && !clean && wantName) {
     const users = await searchUsers(wantName);
     const matches = users.filter((user) => userNameOf(user).toLowerCase() === wantName.toLowerCase());
+    person = matches[0] || null;
     if (matches.length === 1) chat = await chatFromUser(matches[0]);
     else if (matches.length > 1) return { ok: false, error: 'More than one Telegram user matches that name.' };
   }
   if (!chat || chat.id == null) return { ok: false, notFound: true, error: 'No exact match for ' + label };
   if (chat.type && chat.type !== 'chatTypePrivate') return { ok: false, error: label + ' is not a user.' };
+  person = person || foundUsers.find((user) => String(user.id) === String(chat.id)) || {};
+  const profile = { name: userNameOf(person), bio: '', country: '' };
   if (!send || !cachedHash) {
+    const skip = (error, chatted) => ({ ok: false, skip: true, chatted: !!chatted, country: profile.country, error });
+    if (person.type === 'userTypeBot' || person.isBot) return skip(label + ' is a bot.');
+    if (person.type === 'userTypeDeleted' || person.isDeleted) return skip(label + ' is a deleted account.');
+    if (person.isSelf) return skip(label + ' is this account itself.');
     try {
       const full = await call('fetchFullUser', [{ id: String(chat.id), accessHash: chat.accessHash }]);
-      if (full && full.fullInfo && full.fullInfo.isContactRequirePremium) {
-        return { ok: false, error: 'This user only accepts messages from Premium accounts.' };
-      }
+      const info = (full && full.fullInfo) || {};
+      profile.bio = String(info.bio || '');
+      profile.country = String((info.settings && info.settings.phoneCountry) || '');
+      if (info.isContactRequirePremium) return skip('This user only accepts messages from Premium accounts.');
     } catch (e) {}
+    if (chat.accessHash) {
+      let past = [];
+      try {
+        const history = await call('fetchMessages', [{ chat, threadId: -1, offsetId: 0, addOffset: 0, limit: 5 }]);
+        past = Array.isArray(history) ? history : ((history && history.messages) || []);
+      } catch (e) {}
+      if (past.some((msg) => msg && !(msg.content && msg.content.action))) return skip('This account already has a chat with ' + label + '.', true);
+    }
   }
   if (!chat.accessHash) return { ok: false, error: 'Telegram found ' + label + ' but the chat is incomplete.' };
-  if (!send) return { ok: true, chatId: String(chat.id), accessHash: String(chat.accessHash), kind: chat.type || 'chatTypePrivate' };
+  if (!send) return { ok: true, chatId: String(chat.id), accessHash: String(chat.accessHash), kind: chat.type || 'chatTypePrivate', profile };
   watchChatId = String(chat.id);
 
   const textOf = (msg) => {
@@ -763,6 +803,80 @@ async ({ username, userId, name, messages, parts, send, chatId, accessHash }) =>
     }
   }
   return { ok: true, chatId: String(chat.id), kind: chat.type || 'chatTypePrivate' };
+  } finally {
+    self.postMessage = nativePost;
+  }
+}
+"""
+
+
+# Reads the chat list only. It does not open a chat or mark anything as read.
+A_REPLIES_JS = r"""
+async ({ leads }) => {
+  const nativePost = self.postMessage.bind(self);
+  const call = (name, args) => new Promise((resolve, reject) => {
+    const messageId = 'desk-' + Date.now().toString(16) + '-' + Math.random().toString(16).slice(2);
+    const orig = self.postMessage;
+    const timer = setTimeout(() => { self.postMessage = orig; reject(new Error('Telegram worker timed out.')); }, 20000);
+    self.postMessage = function(data) {
+      for (const payload of (data && data.payloads) || []) {
+        if (!payload || payload.messageId !== messageId || payload.type !== 'methodResponse') continue;
+        clearTimeout(timer);
+        self.postMessage = orig;
+        if (payload.error) reject(new Error(payload.error.message || 'Telegram call failed.'));
+        else resolve(payload.response);
+      }
+      return orig.apply(this, arguments);
+    };
+    self.onmessage({ data: { payloads: [{ type: 'callMethod', messageId, name, args }] } });
+  });
+  const real = (msg) => msg && typeof msg === 'object' && !(msg.content && msg.content.action);
+  const textOf = (msg) => {
+    const text = msg.content && msg.content.text;
+    return String((text && text.text) || (typeof text === 'string' ? text : '')).replace(/\s+/g, ' ').trim();
+  };
+  const chats = {};
+  const last = {};
+  const idByName = {};
+  const keepLast = (id, msg) => { if (real(msg) && (!last[id] || Number(msg.id) > Number(last[id].id))) last[id] = msg; };
+  const keepName = (id, row) => {
+    for (const item of (row && row.usernames) || []) if (item && item.username) idByName[String(item.username).toLowerCase()] = id;
+    if (row && row.username) idByName[String(row.username).toLowerCase()] = id;
+  };
+  try {
+    let arg = { limit: 100 };
+    for (let page = 0; page < 3; page++) {
+      const result = await call('fetchChats', [arg]);
+      const rows = (result && result.chats) || [];
+      let fresh = 0;
+      for (const chat of rows) {
+        if (!chats[String(chat.id)]) fresh++;
+        chats[String(chat.id)] = chat;
+        keepName(String(chat.id), chat);
+        keepLast(String(chat.id), chat.lastMessage);
+      }
+      for (const user of (result && result.users) || []) keepName(String(user.id), user);
+      for (const msg of (result && result.messages) || []) if (msg) keepLast(String(msg.chatId), msg);
+      for (const [id, msg] of Object.entries((result && result.lastMessageByChatId) || {})) keepLast(id, msg);
+      if (rows.length < 100 || !fresh || result.nextOffsetDate == null) break;
+      const peer = rows.find((chat) => String(chat.id) === String(result.nextOffsetPeerId)) || rows[rows.length - 1];
+      arg = { limit: 100, offsetDate: result.nextOffsetDate, offsetId: result.nextOffsetId, offsetPeer: peer };
+    }
+    const replied = [];
+    for (const lead of leads) {
+      const id = idByName[String(lead.username || '').toLowerCase()];
+      const msg = id && last[id];
+      if (!msg) continue;
+      if (!msg.isOutgoing) { replied.push(lead.id); continue; }
+      // Our opener is still the last message, so there is no reply yet.
+      if (textOf(msg) === String(lead.opener || '').replace(/\s+/g, ' ').trim()) continue;
+      try {
+        const history = await call('fetchMessages', [{ chat: chats[id], threadId: -1, offsetId: 0, addOffset: 0, limit: 20 }]);
+        const rows = Array.isArray(history) ? history : ((history && history.messages) || []);
+        if (rows.some((row) => real(row) && !row.isOutgoing)) replied.push(lead.id);
+      } catch (e) {}
+    }
+    return { ok: true, ids: replied };
   } finally {
     self.postMessage = nativePost;
   }
@@ -917,7 +1031,7 @@ def _attach_api_worker(cdp: _Cdp) -> tuple[str, int]:
     return "", len(workers)
 
 
-def _deliver_web_a(endpoint: str, payload: dict) -> dict:
+def _deliver_web_a(endpoint: str, payload: dict, script: str = A_WORKER_JS) -> dict:
     ws_url = _browser_ws_url(endpoint)
     if not ws_url:
         raise WorkerNotReady("Telegram Web A worker is not ready.")
@@ -935,7 +1049,7 @@ def _deliver_web_a(endpoint: str, payload: dict) -> dict:
                 "Telegram Web A worker is not ready. Saw " + str(worker_count) + " worker(s)."
             )
         result = cdp.call("Runtime.evaluate", {
-            "expression": "(" + A_WORKER_JS + ")(" + json.dumps(payload) + ")",
+            "expression": "(" + script + ")(" + json.dumps(payload) + ")",
             "awaitPromise": True,
             "returnByValue": True,
         }, session_id=session_id, timeout=120)
@@ -1073,18 +1187,6 @@ def lead_label(lead: dict | str) -> str:
     return name or "lead"
 
 
-RESOLVE_CACHE: dict[str, tuple[float, str, dict]] = {}
-
-
-def _lead_cache_key(lead: dict | str) -> str:
-    if isinstance(lead, str):
-        return lead.strip().lstrip("@").lower()
-    username = str(lead.get("username") or "").strip().lstrip("@").lower()
-    user_id = "".join(ch for ch in str(lead.get("user_id") or "") if ch.isdigit())
-    name = " ".join(str(lead.get("name") or "").split()).lower()
-    return username or user_id or name
-
-
 def _deliver(endpoint: str, lead: dict | str, messages: list[str], send: bool, parts: list[dict] | None = None, resolved: dict | None = None) -> dict:
     if isinstance(lead, str):
         lead = {"username": lead}
@@ -1127,6 +1229,8 @@ def _deliver(endpoint: str, lead: dict | str, messages: list[str], send: bool, p
                     raise WorkerNotReady("Telegram Web A worker is not ready.")
                 result = _worker_evaluate(debugger, payload)
 
+    if result.get("skip"):
+        raise LeadSkipped(str(result.get("error") or "Skipped."), bool(result.get("chatted")), str(result.get("country") or ""))
     if result.get("notFound"):
         raise UserNotFound(result.get("error") or ("Telegram found no exact match for " + lead_label(lead)))
     error = str(result.get("error") or "")
@@ -1142,14 +1246,16 @@ def _deliver(endpoint: str, lead: dict | str, messages: list[str], send: bool, p
 
 
 def resolve_username(endpoint: str, lead: dict | str) -> dict:
-    result = _deliver(endpoint, lead, [], send=False)
-    RESOLVE_CACHE[endpoint] = (time.time(), _lead_cache_key(lead), result)
-    return result
+    return _deliver(endpoint, lead, [], send=False)
 
 
-def send_opener(endpoint: str, lead: dict | str, messages: list[str], parts: list[dict] | None = None) -> None:
-    cached = RESOLVE_CACHE.get(endpoint)
-    resolved = None
-    if cached and time.time() - cached[0] < 180 and cached[1] == _lead_cache_key(lead):
-        resolved = cached[2]
+def send_opener(endpoint: str, lead: dict | str, messages: list[str], parts: list[dict] | None = None, resolved: dict | None = None) -> None:
+    """Pass the lookup result as resolved so the same person is not searched twice."""
     _deliver(endpoint, lead, messages, send=True, parts=parts, resolved=resolved)
+
+
+def find_replies(endpoint: str, leads: list[dict]) -> dict:
+    """Lead ids that wrote back. Telegram Web K is not supported."""
+    if not any("telegram.org/a" in str(row.get("url") or "") for row in _json_rows(endpoint) if row.get("type") == "page"):
+        return {"ids": []}
+    return _deliver_web_a(endpoint, {"leads": leads}, A_REPLIES_JS)

@@ -150,6 +150,10 @@ async function refresh() {
     runState.className = 'run-state ' + (running || fromPanel ? 'on' : 'off');
     runState.querySelector('span').textContent = running ? 'Running' : (fromPanel ? fromPanel + ' started from 21snaps' : 'Stopped');
     document.getElementById('mode').textContent = (running ? 'Worker is running.' : (fromPanel ? 'Only accounts started from 21snaps are running.' : 'Worker is stopped.')) + ' Pulling usernames from 21snaps, looking each person up, then sending one unique text opener. A miss waits before the next search.';
+    if (state.vps_paused) {
+        runState.className = 'run-state off';
+        runState.querySelector('span').textContent = 'Paused after 2 floods. Press Resume on 21snaps.';
+    }
     const scanning = scanBusy || !!state.scanning || !state.scanned;
     setScanning(scanning, scanning ? 'Scanning open AdsPower and Linken browsers…' : '');
     if (!pointerHeld) document.getElementById('rows').innerHTML = (state.accounts || []).map(row => `<tr>

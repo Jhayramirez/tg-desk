@@ -15,9 +15,13 @@ def execute_browser_job(payload: dict) -> dict:
         if kind == "resolve":
             return {"ok": True, "data": telegram.resolve_username(endpoint, lead)}
         if kind == "send":
-            telegram.send_opener(endpoint, lead, payload.get("messages") or [], payload.get("parts") or [])
+            telegram.send_opener(endpoint, lead, payload.get("messages") or [], payload.get("parts") or [], payload.get("resolved"))
             return {"ok": True, "data": {}}
+        if kind == "replies":
+            return {"ok": True, "data": telegram.find_replies(endpoint, payload.get("leads") or [])}
         return {"ok": False, "error": "error", "detail": "Unknown browser job."}
+    except telegram.LeadSkipped as exc:
+        return {"ok": False, "error": "skipped", "detail": str(exc)[:180], "chatted": exc.chatted, "country": exc.country}
     except telegram.UserNotFound as exc:
         return {"ok": False, "error": "not_found", "detail": str(exc)[:180]}
     except telegram.WorkerNotReady as exc:

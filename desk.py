@@ -72,6 +72,11 @@ PANEL_STOPPED: dict[str, int] = {}
 PANEL_PENDING: dict[str, str | None] = {}
 FLOOD_PENDING: set[str] = set()
 EXCLUDED: set[str] | None = None
+VPS_PAUSED = False
+# Leads whose send timed out. If the chat exists on the next try, that message did go out.
+MAYBE_SENT: dict[int, str] = {}
+# Lookup results kept until the lead is finished, so a retry does not search the same person again.
+FOUND: dict[tuple, dict] = {}
 CHECKPOINTS_READY = False
 LAST_PUSH_STATE = ""
 LAST_SETTINGS_STATE = ""
@@ -455,7 +460,7 @@ def set_account_included(account: str, included: bool) -> None:
 
 def may_run(account: str) -> bool:
     """True when this account may claim and send right now."""
-    if not account or is_excluded(account):
+    if not account or VPS_PAUSED or is_excluded(account):
         return False
     with PANEL_LOCK:
         row = PANEL.get(account) or {}
@@ -491,6 +496,7 @@ def push_panel_changes() -> None:
 
 
 def pull_controls() -> None:
+    global VPS_PAUSED
     with PANEL_LOCK:
         flooded = list(FLOOD_PENDING)
     for account in flooded:
@@ -500,7 +506,12 @@ def pull_controls() -> None:
     if code != 200:
         return
     started = []
+    paused = bool(body.get("vps_paused"))
+    if paused != VPS_PAUSED:
+        note("2 accounts were flooded within an hour. New chats on this VPS are paused until you press Resume on 21snaps." if paused else "This VPS was resumed from 21snaps.")
     with PANEL_LOCK:
+        pause_changed = paused != VPS_PAUSED
+        VPS_PAUSED = paused
         fresh = {}
         for row in body.get("controls") or []:
             key = clean_username(row.get("username") or "")
@@ -524,7 +535,7 @@ def pull_controls() -> None:
             PANEL_SEEN_PATH.write_text(json.dumps(seen, indent=2) + "\n")
     for key in started:
         note(key + " was started from 21snaps.")
-    if changed:
+    if changed or pause_changed:
         publish_accounts()
 
 
@@ -793,6 +804,8 @@ def unwrap_browser_result(result: dict) -> dict:
         return result.get("data") or {}
     kind = str(result.get("error") or "")
     detail = str(result.get("detail") or "Browser action failed.")
+    if kind == "skipped":
+        raise telegram.LeadSkipped(detail, bool(result.get("chatted")), str(result.get("country") or ""))
     if kind == "not_found":
         raise telegram.UserNotFound(detail)
     if kind == "worker":
@@ -995,7 +1008,23 @@ def process_account(row: dict) -> None:
         time.sleep(random.randint(3, 8))
 
         try:
-            run_browser_job({"kind": "resolve", "endpoint": row["endpoint"], "lead": target}, timeout=90)
+            # After a send timeout, look again: that is how we see whether the message went out.
+            found = None if lead_id in MAYBE_SENT else FOUND.get((account, lead_id))
+            if not found:
+                found = run_browser_job({"kind": "resolve", "endpoint": row["endpoint"], "lead": target}, timeout=90)
+            if lead_id is not None:
+                FOUND[(account, lead_id)] = found
+        except telegram.LeadSkipped as exc:
+            sent = MAYBE_SENT.pop(lead_id, "") if lead_id is not None else ""
+            if exc.chatted and sent:
+                finish_lead(leads, lead, lead_id, "done", "Opener sent. Confirmed after a timeout.", sent, exc.country)
+                mark_account(account, True)
+                note(f"The earlier opener to {target_label} did arrive.")
+                return
+            finish_lead(leads, lead, lead_id, "skipped", str(exc)[:180], "", exc.country)
+            wait_account(account, random.randint(50, 120))
+            note(f"Skipped {target_label}: {exc}")
+            return
         except TimeoutError:
             wait_account(account, random.randint(25, 50))
             note(f"Lookup timed out for {target_label}. Keeping it processing and waiting before retry.")
@@ -1023,6 +1052,15 @@ def process_account(row: dict) -> None:
             note(f"Lookup failed for {target_label}: {exc}")
             return
 
+        profile = found.get("profile") or {}
+        country = str(profile.get("country") or "").upper()
+        wanted = [code for code in str(saved_settings().get("countries") or "").split(",") if code]
+        if wanted and country and country not in wanted:
+            finish_lead(leads, lead, lead_id, "skipped", f"Country {country} is not on your list.", "", country)
+            wait_account(account, random.randint(50, 120))
+            note(f"Skipped {target_label}: country {country} is not on your list.")
+            return
+
         time.sleep(random.randint(5, 12))
         if not may_run(account):
             release_lead(leads, lead, lead_id, account)
@@ -1036,6 +1074,8 @@ def process_account(row: dict) -> None:
             "username": target.get("username") or "",
             "name": target.get("name") or "",
             "user_id": target.get("user_id") or "",
+            "profile_name": profile.get("name") or "",
+            "bio": profile.get("bio") or "",
         }, timeout=50)
         if opener_code == 0:
             wait_account(account, random.randint(25, 50))
@@ -1071,8 +1111,11 @@ def process_account(row: dict) -> None:
                 "lead": target,
                 "messages": [text],
                 "parts": parts,
+                "resolved": {"chatId": found.get("chatId"), "accessHash": found.get("accessHash")},
             }, timeout=90)
         except TimeoutError:
+            if lead_id is not None:
+                MAYBE_SENT[lead_id] = text
             wait_account(account, random.randint(25, 50))
             note(f"Send timed out for {target_label}. Keeping it processing and waiting before retry.")
             return
@@ -1108,7 +1151,7 @@ def process_account(row: dict) -> None:
             note(f"Send failed for {target_label}: {exc}")
             return
 
-        finish_lead(leads, lead, lead_id, "done", "Opener sent.", text)
+        finish_lead(leads, lead, lead_id, "done", "Opener sent.", text, country)
         mark_account(account, True)
         note(f"Sent opener to {target_label}")
     finally:
@@ -1186,6 +1229,9 @@ def decorate_accounts(accounts: list) -> list[dict]:
         elif not item["included"]:
             item["wait_state"] = "blocked"
             item["wait_label"] = "Excluded"
+        elif VPS_PAUSED:
+            item["wait_state"] = "peer_flood"
+            item["wait_label"] = "VPS paused"
         elif hold == "PEER_FLOOD" and wait > 0:
             item["wait_state"] = "peer_flood"
             item["wait_label"] = "PEER_FLOOD pause"
@@ -1214,14 +1260,53 @@ def decorate_accounts(accounts: list) -> list[dict]:
     return rows
 
 
-def finish_lead(leads: list[dict], lead: dict, lead_id, status: str, note_text: str, opener: str) -> None:
+def finish_lead(leads: list[dict], lead: dict, lead_id, status: str, note_text: str, opener: str, country: str = "") -> None:
     if lead_id is not None:
-        snaps("/api/tg-desk/finish", {"id": lead_id, "status": status, "note": note_text, "opener": opener})
+        MAYBE_SENT.pop(lead_id, None)
+        for key in [key for key in list(FOUND) if key[1] == lead_id]:
+            FOUND.pop(key, None)
+        snaps("/api/tg-desk/finish", {"id": lead_id, "status": status, "note": note_text, "opener": opener, "country": country})
         return
     lead["status"] = status
     lead["note"] = note_text
     lead["opener"] = opener
     save_leads(leads)
+
+
+def check_replies() -> None:
+    """Mark leads that wrote back. Only reads chats this desk already opened."""
+    code, body = snaps("/api/tg-desk/awaiting?desk_id=" + desk_id(), timeout=20)
+    if code != 200:
+        return
+    waiting: dict[str, list] = {}
+    for lead in body.get("leads") or []:
+        waiting.setdefault(str(lead.get("claimed_by") or ""), []).append(lead)
+    with LOCK:
+        rows = [dict(row) for row in STATE.get("accounts") or []]
+    for row in rows:
+        account = account_key(row)
+        endpoint = str(row.get("endpoint") or "")
+        with LOCK:
+            busy = endpoint in BUSY_ENDPOINTS
+        if row.get("status") != "ok" or busy or not endpoint or not waiting.get(account):
+            continue
+        try:
+            ids = run_browser_job({"kind": "replies", "endpoint": endpoint, "leads": waiting[account]}, timeout=60).get("ids") or []
+        except Exception as exc:
+            note(f"Could not check replies on {account}: {str(exc)[:120]}")
+            continue
+        if ids:
+            snaps("/api/tg-desk/replies", {"account": account, "ids": ids}, timeout=20)
+            note(f"{account} has {len(ids)} new repl{'y' if len(ids) == 1 else 'ies'}.")
+
+
+def replies_loop() -> None:
+    while True:
+        time.sleep(600)
+        try:
+            check_replies()
+        except Exception as exc:
+            note(str(exc)[:180], "error")
 
 
 def scan_loop() -> None:
@@ -1269,6 +1354,7 @@ class Handler(BaseHTTPRequestHandler):
                 accounts = [dict(row) for row in (STATE.get("accounts") or []) if isinstance(row, dict)]
             payload_state["accounts"] = decorate_accounts(accounts)
             payload_state["panel_running"] = panel_running()
+            payload_state["vps_paused"] = VPS_PAUSED
             payload = json.dumps(payload_state).encode()
             self._send(200, payload, "application/json")
             return
@@ -1309,6 +1395,7 @@ def main() -> None:
     threading.Thread(target=heartbeat_loop, daemon=True).start()
     threading.Thread(target=controls_loop, daemon=True).start()
     threading.Thread(target=scan_loop, daemon=True).start()
+    threading.Thread(target=replies_loop, daemon=True).start()
     threading.Thread(target=loop, daemon=True).start()
     port = int(CONFIG.get("port") or 8765)
     print(f"Telegram desk on http://127.0.0.1:{port}")
