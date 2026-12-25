@@ -25,6 +25,7 @@ if str(ROOT) not in sys.path:
 
 import browsers
 import browser_worker
+import reveal
 import telegram
 CONFIG = json.loads((ROOT / "config.json").read_text())
 LEADS_PATH = ROOT / "leads.json"
@@ -842,6 +843,21 @@ def inspect_browser(item: dict) -> dict:
     return row
 
 
+def reveal_browser(endpoint: str) -> str:
+    """Return an error to show, or nothing. Skips the browser pool so it works while the account is busy."""
+    with LOCK:
+        known = {str(row.get("endpoint") or "") for row in (STATE.get("accounts") or [])}
+    try:
+        if endpoint not in known:
+            known = {row["endpoint"] for row in browsers.open_browsers(CONFIG)}
+        if not endpoint or endpoint not in known:
+            return "That browser is not open anymore."
+        reveal.reveal(endpoint)
+    except Exception as exc:
+        return "Could not reveal this browser: " + str(exc)[:160]
+    return ""
+
+
 def _scan() -> list[dict]:
     found = []
     pull_checkpoints()
@@ -1276,6 +1292,10 @@ class Handler(BaseHTTPRequestHandler):
             save_vps(body.get("vps") or "")
         elif self.path == "/api/include":
             set_account_included(str(body.get("account") or ""), bool(body.get("included")))
+        elif self.path == "/api/reveal":
+            error = reveal_browser(str(body.get("endpoint") or ""))
+            self._send(200, json.dumps({"ok": not error, "error": error}).encode(), "application/json")
+            return
         self._send(200, b'{"ok":true}', "application/json")
 
 

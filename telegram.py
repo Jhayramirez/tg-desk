@@ -857,8 +857,8 @@ def _browser_ws_url(endpoint: str) -> str:
 
 
 class _Cdp:
-    def __init__(self, url: str):
-        self.ws = create_connection(url, timeout=90)
+    def __init__(self, url: str, timeout: float = 90):
+        self.ws = create_connection(url, timeout=timeout, suppress_origin=True)
         self.next_id = 0
 
     def call(self, method: str, params: dict | None = None, session_id: str | None = None, timeout: float = 15) -> dict:
@@ -946,7 +946,7 @@ def _deliver_web_a(endpoint: str, payload: dict) -> dict:
 
 
 def _worker_evaluate(debugger_url: str, payload: dict) -> dict:
-    ws = create_connection(debugger_url, timeout=90)
+    ws = create_connection(debugger_url, timeout=90, suppress_origin=True)
     try:
         expression = "(" + A_WORKER_JS + ")(" + json.dumps(payload) + ")"
         ws.send(json.dumps({

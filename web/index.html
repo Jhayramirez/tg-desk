@@ -58,8 +58,9 @@
     </p>
     <p class="scan-status on" id="scan-status"><i class="spin"></i> <span>Scanning open AdsPower and Linken browsers…</span></p>
     <p id="mode"></p>
+    <p class="bad" id="reveal-status"></p>
     <table>
-        <thead><tr><th>Use</th><th>VPS</th><th>Browser</th><th>Profile</th><th>Telegram</th><th>Name</th><th>Phone</th><th>Adds</th><th>Wait</th><th>Resume</th><th>Status</th></tr></thead>
+        <thead><tr><th>Use</th><th>VPS</th><th>Browser</th><th>Profile</th><th>Telegram</th><th>Name</th><th>Phone</th><th>Adds</th><th>Wait</th><th>Resume</th><th>Status</th><th></th></tr></thead>
         <tbody id="rows"></tbody>
     </table>
     <h2>Log</h2>
@@ -118,6 +119,22 @@ function tickResume() {
         cell.textContent = resumeLabel({ resume_unix: Number(cell.dataset.resume || 0) });
     });
 }
+// Redrawing the rows between press and release would swallow the click.
+let pointerHeld = false;
+document.addEventListener('pointerdown', () => { pointerHeld = true; });
+['pointerup', 'pointercancel'].forEach(name => document.addEventListener(name, () => setTimeout(() => { pointerHeld = false; }, 50)));
+document.getElementById('rows').addEventListener('click', async (event) => {
+    const button = event.target.closest('[data-reveal]');
+    if (!button || button.disabled) return;
+    const status = document.getElementById('reveal-status');
+    status.textContent = '';
+    try {
+        const response = await fetch('/api/reveal', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ endpoint: button.dataset.reveal }) });
+        status.textContent = (await response.json()).error || '';
+    } catch (error) {
+        status.textContent = 'The desk did not answer. Check that its window is still open.';
+    }
+});
 async function refresh() {
     const state = await (await fetch('/api/state')).json();
     const vps = state.vps || '';
@@ -135,7 +152,7 @@ async function refresh() {
     document.getElementById('mode').textContent = (running ? 'Worker is running.' : (fromPanel ? 'Only accounts started from 21snaps are running.' : 'Worker is stopped.')) + ' Pulling usernames from 21snaps, looking each person up, then sending one unique text opener. A miss waits before the next search.';
     const scanning = scanBusy || !!state.scanning || !state.scanned;
     setScanning(scanning, scanning ? 'Scanning open AdsPower and Linken browsers…' : '');
-    document.getElementById('rows').innerHTML = (state.accounts || []).map(row => `<tr>
+    if (!pointerHeld) document.getElementById('rows').innerHTML = (state.accounts || []).map(row => `<tr>
         <td><label><input type="checkbox" data-account="${esc(row.account_key || '')}" ${row.included === false ? '' : 'checked'} ${row.account_key ? '' : 'disabled'}> Include</label></td>
         <td>${esc(vps || 'UNKNOWN')}</td>
         <td>${esc(row.browser || '')}</td>
@@ -147,10 +164,13 @@ async function refresh() {
         <td><span class="pill ${esc(row.wait_state || 'blocked')}">${esc(row.wait_label || '—')}</span></td>
         <td class="resume" data-resume="${Number(row.resume_unix || 0)}">${esc(resumeLabel(row))}</td>
         <td class="${row.status === 'ok' ? 'ok' : 'bad'}">${esc(row.status || '')}${row.detail ? ' · ' + esc(row.detail) : ''}</td>
+        <td><button class="ghost" data-reveal="${esc(row.endpoint || '')}" ${row.endpoint ? '' : 'disabled'}>Reveal</button></td>
     </tr>`).join('') || (scanning
-        ? '<tr><td colspan="11"><span class="scan-status on"><i class="spin"></i> Scanning open AdsPower and Linken browsers…</span></td></tr>'
-        : '<tr><td colspan="11">No open AdsPower or Linken browser answered.</td></tr>');
+        ? '<tr><td colspan="12"><span class="scan-status on"><i class="spin"></i> Scanning open AdsPower and Linken browsers…</span></td></tr>'
+        : '<tr><td colspan="12">No open AdsPower or Linken browser answered.</td></tr>');
     document.querySelectorAll('input[data-account]').forEach(box => {
+        if (box.dataset.bound) return;
+        box.dataset.bound = '1';
         box.addEventListener('change', async () => {
             if (!box.dataset.account) return;
             await post('/api/include', { account: box.dataset.account, included: box.checked });
