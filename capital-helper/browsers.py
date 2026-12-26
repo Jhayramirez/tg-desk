@@ -99,7 +99,7 @@ def _remembered(uuid: str) -> str:
 PROCESS_PS = r"""
 $found = @(Get-CimInstance Win32_Process | Where-Object { ($_.ExecutablePath -match 'linken' -or $_.CommandLine -match 'linken') -and $_.CommandLine -notmatch '--type=' -and $_.Name -notmatch 'powershell|python|cmd.exe' })
 $open = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue)
-$rows = @($found | ForEach-Object { $id = $_.ProcessId; [pscustomobject]@{ name = $_.Name; cmd = $_.CommandLine; ports = @($open | Where-Object { $_.OwningProcess -eq $id } | ForEach-Object { [int]$_.LocalPort } | Sort-Object -Unique) } })
+$rows = @($found | ForEach-Object { $id = $_.ProcessId; [pscustomobject]@{ pid = $id; name = $_.Name; cmd = $_.CommandLine; ports = @($open | Where-Object { $_.OwningProcess -eq $id } | ForEach-Object { [int]$_.LocalPort } | Sort-Object -Unique) } })
 ConvertTo-Json -InputObject $rows -Depth 4 -Compress
 """
 
@@ -126,6 +126,10 @@ def processes() -> list[dict]:
     return rows
 
 
+def is_window(row: dict) -> bool:
+    return "--user-data-dir" in row["cmd"] or str(row.get("name")).lower() == "chrome.exe"
+
+
 def _sessions(ports: list[int]) -> tuple[int, list[dict], str]:
     """The first port that answers like Linken's API, its sessions, and what went wrong if none did."""
     problem = "off"
@@ -145,7 +149,7 @@ def _sessions(ports: list[int]) -> tuple[int, list[dict], str]:
 def linken() -> tuple[list[dict], dict]:
     """Every open Linken session. One without an endpoint is open, but Linken gave no way to connect to it."""
     running = processes()
-    windows = [row for row in running if "--user-data-dir" in row["cmd"] or str(row.get("name")).lower() == "chrome.exe"]
+    windows = [row for row in running if is_window(row)]
     saved_port = _read(PORT_PATH)
     wanted = saved_port if isinstance(saved_port, int) else LINKEN_PORT
     port, sessions, problem = _sessions([wanted, LINKEN_PORT] + [one for row in running if row not in windows for one in row["ports"]])

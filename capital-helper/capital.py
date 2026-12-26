@@ -20,6 +20,7 @@ from pathlib import Path
 
 import browsers
 import cdp
+import notes
 
 ROOT = Path(__file__).resolve().parent
 KEY_PATH = ROOT / "capital_key.txt"
@@ -32,7 +33,7 @@ API = "https://api.capitalbot.ai"
 EXTENSION_ID = "iifpommohcogpkehkhgfhklbglfnjdgk"
 
 LOCK = threading.Lock()
-STATE: dict = {"rows": [], "busy": "", "note": "", "manager_ok": True, "linken": {"ok": True}, "scanned_at": 0}
+STATE: dict = {"rows": [], "busy": "", "note": "", "manager_ok": True, "linken": {"ok": True}, "notes": "", "scanned_at": 0}
 ENDPOINTS: dict[str, str] = {}
 ITEMS: dict[str, dict] = {}
 KEYS: dict[str, str] = {}
@@ -530,6 +531,16 @@ def reopen_many(ids: list[str]) -> None:
         set_state(busy="")
 
 
+def move_notes(width: int, height: int) -> None:
+    set_state(busy="Looking for Linken notes…", notes="")
+    try:
+        pids = [int(row["pid"]) for row in browsers.processes() if browsers.is_window(row) and row.get("pid")]
+        said = notes.words(notes.move_all(pids, width, height, lambda text: set_state(busy=text)))
+    except Exception as exc:
+        said = "The notes were not moved. " + str(exc)[:160]
+    set_state(notes=said, busy="")
+
+
 def run_many(title: str, ids: list[str], work, *args) -> None:
     good = done = 0
 
@@ -626,6 +637,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(422, {"error": "Type the Api port number from Linken's settings."})
             browsers.PORT_PATH.write_text(port, encoding="utf-8")
             return self.reply(200, {"ok": True}) if start_job(scan) else self.reply(409, busy)
+        if self.path == "/api/notes":
+            try:
+                width, height = int(body.get("width")), int(body.get("height"))
+            except (TypeError, ValueError):
+                width = height = 0
+            if not 150 <= width <= 900 or not 100 <= height <= 1500:
+                return self.reply(422, {"error": "Use a width of 150 to 900 and a height of 100 to 1500."})
+            return self.reply(200, {"ok": True}) if start_job(move_notes, width, height) else self.reply(409, busy)
         if self.path == "/api/reopen":
             with LOCK:
                 fits = {row["id"] for row in STATE["rows"] if row["state"] == "no_port"}
