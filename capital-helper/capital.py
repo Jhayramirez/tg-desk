@@ -499,6 +499,7 @@ def read_browser(item: dict) -> dict:
 
 
 def scan() -> None:
+    """List the open browsers, then read the account, model, preset and Start/Stop state of those that are ready."""
     set_state(busy="Looking for open browsers…", note="")
     try:
         found, manager_ok, linken = browsers.discover(ADSPOWER)
@@ -518,6 +519,9 @@ def scan() -> None:
                 done += 1
                 set_state(busy=f"Reading browsers… {done}/{len(found)}", rows=listed())
         set_state(rows=listed(), manager_ok=manager_ok, scanned_at=int(time.time()))
+        ready = [row["id"] for row in listed() if row["state"] == "has_key" and row["snapchat"]]
+        if ready:
+            run_many("Reading account, model, preset and bot", ready, settings, "", "")
     except Exception as exc:
         set_state(note="Scan failed. " + str(exc)[:160])
     finally:
@@ -817,7 +821,7 @@ class Handler(BaseHTTPRequestHandler):
                 started = start_job(run_many, "Adding the key", ids, login, bool(body.get("reload")))
             else:
                 model, preset = str(body.get("model") or "").strip(), str(body.get("preset") or "").strip()
-                started = start_job(run_many, "Setting model and preset" if model or preset else "Checking model and preset", ids, settings, model, preset)
+                started = start_job(run_many, "Setting model and preset" if model or preset else "Reading account, model, preset and bot", ids, settings, model, preset)
             return self.reply(200, {"ok": True}) if started else self.reply(409, busy)
         return self.reply(404, {"error": "Not found."})
 
