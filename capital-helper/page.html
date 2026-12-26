@@ -81,6 +81,9 @@
     <select id="preset" aria-label="Setting preset"></select>
     <button type="button" id="set" disabled>Set</button>
     <button type="button" class="plain" id="check" disabled>Check current</button>
+    <button type="button" id="start" disabled>Start</button>
+    <button type="button" class="plain" id="stop" disabled>Stop</button>
+    <button type="button" class="plain" id="cancel" hidden>Cancel the rest</button>
 </div>
 <script>
 const $ = (id) => document.getElementById(id);
@@ -130,7 +133,8 @@ function card(row) {
         <dt>License</dt><dd>${licenseCell(row)}</dd>
         <dt>Account</dt><dd>${esc(row.account || '—')}</dd>
         <dt>Model</dt><dd>${esc(row.model || '—')}</dd>
-        <dt>Preset</dt><dd>${esc(row.preset || '—')}</dd></dl>
+        <dt>Preset</dt><dd>${esc(row.preset || '—')}</dd>
+        <dt>Bot</dt><dd>${row.running === 'yes' ? '<span class="ok">Running</span>' : row.running === 'no' ? 'Stopped' : '—'}</dd></dl>
         ${said ? `<p class="said wait">${esc(said)}</p>` : ''}
         <button type="button" class="plain reveal" data-reveal="${esc(row.id)}" aria-label="Reveal ${esc(row.name)}">Reveal</button></label>`;
 }
@@ -187,6 +191,10 @@ function draw() {
     $('set').disabled = !!state.busy || !hasKey || !($('model').value || $('preset').value);
     $('set').textContent = `Set on ${hasKey}`;
     $('check').disabled = !!state.busy || !hasKey;
+    $('start').disabled = $('stop').disabled = !!state.busy || !hasKey;
+    $('start').textContent = `Start ${hasKey}`;
+    $('stop').textContent = `Stop ${hasKey}`;
+    $('cancel').hidden = !state.can_cancel;
 }
 async function load() {
     try {
@@ -230,6 +238,13 @@ $('key-form').addEventListener('submit', async (event) => {
 });
 ['model', 'preset'].forEach((id) => $(id).addEventListener('change', draw));
 $('set').addEventListener('click', () => post('/api/settings', { ids: [...picked], model: $('model').value, preset: $('preset').value }));
+const pressOn = (what) => {
+    const ids = state.rows.filter((row) => picked.has(row.id) && canSet(row)).map((row) => row.id);
+    if (what === 'stop' || confirm(`Start Capital AI in ${ids.length} browser${ids.length === 1 ? '' : 's'}? It begins chatting and using your credits. Any without an account, model or preset are left stopped.`)) post('/api/press', { ids, what });
+};
+$('start').addEventListener('click', () => pressOn('start'));
+$('stop').addEventListener('click', () => pressOn('stop'));
+$('cancel').addEventListener('click', () => post('/api/cancel'));
 $('check').addEventListener('click', () => post('/api/settings', { ids: [...picked] }));
 load();
 setInterval(load, 1500);

@@ -42,6 +42,7 @@ KEYS: dict[str, str] = {}
 EXTENSIONS: dict[str, tuple[str, str]] = {}
 ADS_NAMES: dict[str, str] = {}
 LICENSES: dict[str, tuple[float, dict]] = {}
+CANCEL = threading.Event()
 CATALOG: dict = {"key": "", "models": [], "presets": []}
 
 READ_JS = r"""
@@ -135,10 +136,31 @@ POPUP_JS = r"""
   const ownText = (el) => [...el.childNodes].filter((node) => node.nodeType === 3).map((node) => node.textContent).join('').trim();
   const choices = (kind, name) => [...document.querySelectorAll('#' + box[kind] + ' .options li')]
     .map((li) => [li, ...li.querySelectorAll('*')].find((el) => ownText(el) === name)).filter(Boolean);
-  await until(() => $('account').value.trim() && document.querySelector('#' + box.preset + ' .options li'), 15000);
+  await until(() => $('account').value.trim() && document.querySelector('#' + box.preset + ' .options li'), job.press === 'stop' ? 4000 : 15000);
   const account = $('account').value.trim();
-  const result = () => ({ ok: true, account, model: label('model'), preset: label('preset') });
-  if (!job.model && !job.preset) { await sleep(800); return result(); }
+  // Before anything is picked, the dropdowns show their own names.
+  const chosen = (kind) => (/^(select |choose |setting )?(a )?(model|preset)s?$/i.test(label(kind)) ? '' : label(kind));
+  // One button starts and stops. Its text says what a press would do.
+  const button = $('swipeBtn');
+  const running = () => { const says = button ? button.textContent.trim() : ''; return /^(stop|pause)/i.test(says) ? 'yes' : /^(start|resume)/i.test(says) ? 'no' : ''; };
+  const result = () => ({ ok: true, account, model: chosen('model'), preset: chosen('preset'), running: running() });
+  if (job.press) {
+    await sleep(1500);
+    if (!running()) return problem('The Start button in Capital AI was not recognised, so it was not pressed.');
+    if (job.press === 'start') {
+      const missing = [['Account', account], ['Model', chosen('model')], ['Preset', chosen('preset')]].filter((one) => !one[1]).map((one) => one[0]);
+      if (missing.length) return { ...result(), ok: false, error: 'Not started. Not set yet: ' + missing.join(', ') + '.' };
+    }
+    const want = job.press === 'start' ? 'yes' : 'no';
+    if (running() === want) return { ...result(), already: true };
+    if (button.disabled) return problem('The button in Capital AI is turned off right now.');
+    window.close = () => {};
+    button.click();
+    await until(() => running() === want, 10000);
+    await sleep(1500);
+    return said.length && running() !== want ? problem('Capital AI did not ' + job.press + '.') : result();
+  }
+  if (!job.model && !job.preset) { await sleep(1500); return result(); }
   if (!account) return problem('Capital AI does not see a Snapchat account.');
   for (const kind of ['model', 'preset']) {
     const name = job[kind];
@@ -436,6 +458,7 @@ def read_browser(item: dict) -> dict:
         "account": "",
         "model": "",
         "preset": "",
+        "running": "",
         "detail": "",
     }
     with LOCK:
@@ -551,11 +574,44 @@ def use_popup(browser: Browser, model: str, preset: str) -> dict:
         return {"result": str(now.get("error") or "Could not open Capital AI.")}
     if now.get("loggedOut"):
         return {"result": "Capital AI is logged out here."}
-    change = {name: str(now.get(name) or "") for name in ("account", "model", "preset")}
+    change = {name: str(now.get(name) or "") for name in ("account", "model", "preset", "running")}
     if not (model or preset):
         return {**change, "result": "", "good": True}
     saved = (not model or change["model"] == model) and (not preset or change["preset"] == preset)
     return {**change, "result": "Saved." if saved else "Capital AI did not keep the change.", "good": saved}
+
+
+def press(row_id: str, what: str) -> dict:
+    """Start or stop Capital AI. Start needs an account, a model and a preset. It never presses a button that would do the opposite."""
+    word = "Started." if what == "start" else "Stopped."
+    with Browser(ENDPOINTS[row_id]) as browser:
+        try:
+            # After a start, Snapchat stays the front tab, as when it is started by hand.
+            before = (browser.in_extension(FRONT_JS + "(0)") or {}).get("before")
+        except RuntimeError:
+            before = 0
+        try:
+            try:
+                done = browser.popup(press=what)
+            except RuntimeError:
+                done = {"ok": True}  # The popup may close itself on a press. The look below tells what happened.
+            seen = {name: str(done[name] or "") for name in ("account", "model", "preset", "running") if done.get(name) or name != "account" and name in done}
+            if done.get("missing") or done.get("loggedOut"):
+                return {"result": "Capital AI is logged out here." if done.get("loggedOut") else "Capital AI was not found here."}
+            if not done.get("ok"):
+                error = str(done.get("error") or "Nothing was pressed.")
+                return {**seen, "result": error + (" " + browser.no_account() if "Account" in error else "")}
+            if done.get("already"):
+                return {**seen, "result": "Already running." if what == "start" else "Already stopped.", "good": True}
+            time.sleep(3)
+            now = browser.popup(peek=True)
+            running = str(now.get("running") or "")
+            if running == ("yes" if what == "start" else "no"):
+                return {**seen, "running": running, "result": word, "good": True}
+            return {**seen, "running": running, "result": f"Pressed, but Capital AI does not show it as {word[:-1].lower()}. Press Reveal to check."}
+        finally:
+            if before and what == "stop":
+                browser.in_extension(FRONT_JS + f"({int(before)})")
 
 
 def show(row_id: str) -> str:
@@ -619,14 +675,18 @@ def move_notes(width: int, height: int, only_one: bool) -> None:
 def run_many(title: str, ids: list[str], work, *args) -> None:
     good = done = 0
 
+    CANCEL.clear()
+
     def one(row_id: str) -> tuple[str, dict]:
+        if CANCEL.is_set():
+            return row_id, {"result": "Cancelled before this one."}
         try:
             return row_id, work(row_id, *args)
         except Exception as exc:
             return row_id, {"result": "Failed. " + str(exc)[:120]}
 
     try:
-        set_state(busy=f"{title}… 0/{len(ids)}")
+        set_state(busy=f"{title}… 0/{len(ids)}", can_cancel=True)
         with ThreadPoolExecutor(max_workers=3) as pool:
             for row_id, change in pool.map(one, ids):
                 done += 1
@@ -638,7 +698,7 @@ def run_many(title: str, ids: list[str], work, *args) -> None:
                 set_state(busy=f"{title}… {done}/{len(ids)}")
         set_state(note=f"{title}: {good} of {len(ids)} done.")
     finally:
-        set_state(busy="")
+        set_state(busy="", can_cancel=False)
 
 
 def start_job(work, *args) -> bool:
@@ -730,6 +790,20 @@ class Handler(BaseHTTPRequestHandler):
             if not ids:
                 return self.reply(422, {"error": "None of the selected browsers needs reopening."})
             return self.reply(200, {"ok": True}) if start_job(reopen_many, ids) else self.reply(409, busy)
+        if self.path == "/api/cancel":
+            CANCEL.set()
+            return self.reply(200, {"ok": True})
+        if self.path == "/api/press":
+            what = body.get("what")
+            if what not in ("start", "stop"):
+                return self.reply(400, {"error": "Bad request."})
+            with LOCK:
+                fits = {row["id"] for row in STATE["rows"] if row["state"] == "has_key" and row["snapchat"]}
+            ids = [row_id for row_id in dict.fromkeys(map(str, body.get("ids") or [])) if row_id in fits]
+            if not ids:
+                return self.reply(422, {"error": "Select browsers that are logged in and have Snapchat open."})
+            started = start_job(run_many, "Starting Capital AI" if what == "start" else "Stopping Capital AI", ids, press, what)
+            return self.reply(200, {"ok": True}) if started else self.reply(409, busy)
         if self.path in {"/api/add", "/api/settings"}:
             adding = self.path == "/api/add"
             with LOCK:
