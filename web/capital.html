@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Capital AI helper</title>
+<style>
+    :root { --bg: #0b0e14; --panel: #141925; --line: #252c3b; --text: #eef2f8; --muted: #93a0b5; --accent: #ffe14d; --ok: #3ee0a0; --bad: #ff6b81; --wait: #f5c451; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.45 "Segoe UI", "Avenir Next", sans-serif; }
+    main { max-width: 1200px; margin: 0 auto; padding: 28px 20px 150px; }
+    h1 { margin: 0; font-size: 26px; }
+    .top, .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .top { justify-content: space-between; margin-bottom: 18px; }
+    .muted { color: var(--muted); }
+    .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; margin-bottom: 14px; }
+    select, input[type=text], input[type=password], input[type=search] { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; font: inherit; }
+    input[type=password], input[type=search] { min-width: 260px; }
+    select { max-width: 220px; }
+    button { background: var(--accent); color: #191600; border: 0; border-radius: 8px; padding: 9px 14px; font: inherit; font-weight: 700; cursor: pointer; }
+    button.plain { background: transparent; color: var(--text); border: 1px solid var(--line); }
+    button.on { border-color: var(--accent); color: var(--accent); }
+    button:disabled { opacity: .45; cursor: default; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .table { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; padding: 11px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+    tr:last-child td { border-bottom: 0; }
+    th { color: var(--muted); font-size: 13px; font-weight: 600; }
+    input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--accent); }
+    .ok { color: var(--ok); } .bad { color: var(--bad); } .wait { color: var(--wait); }
+    td small { display: block; color: var(--muted); overflow-wrap: anywhere; }
+    .bar { position: fixed; inset: auto 0 0; background: var(--panel); border-top: 1px solid var(--line); padding: 14px 20px; display: flex; gap: 14px; justify-content: center; align-items: center; flex-wrap: wrap; }
+</style>
+</head>
+<body>
+<main>
+    <div class="top"><h1>Capital AI helper</h1><button type="button" class="plain" id="scan">Scan again</button></div>
+    <form class="panel row" id="key-form">
+        <label for="key">Capital AI key</label>
+        <input type="password" id="key" autocomplete="off" placeholder="Paste your key">
+        <button type="submit">Save key</button>
+        <span id="key-note" class="muted"></span>
+    </form>
+    <div class="row" style="margin-bottom:12px">
+        <input type="search" id="search" placeholder="Search session, like SRJ51" aria-label="Search session">
+        <button type="button" class="plain on" id="only-snap" aria-pressed="true">Snapchat open</button>
+        <button type="button" class="plain" id="only-missing" aria-pressed="false">Needs key</button>
+        <span id="count" class="muted"></span>
+    </div>
+    <div class="table"><table>
+        <thead><tr><th><input type="checkbox" id="all" aria-label="Select all shown"></th><th>Session</th><th>Snapchat</th><th>Capital AI</th><th>License</th><th>Account, model, preset</th></tr></thead>
+        <tbody id="rows"></tbody>
+    </table></div>
+</main>
+<div class="bar">
+    <span id="status" role="status" class="muted"></span>
+    <button type="button" id="add" disabled>Add key</button>
+    <label class="row"><input type="checkbox" id="reload" checked> Reload Snapchat after</label>
+    <select id="model" aria-label="Model"></select>
+    <select id="preset" aria-label="Setting preset"></select>
+    <button type="button" id="set" disabled>Set</button>
+    <button type="button" class="plain" id="check" disabled>Check current</button>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+const picked = new Set();
+let state = { rows: [] };
+let onlySnap = true;
+let onlyMissing = false;
+let problem = '';
+let drawn = '';
+
+async function post(path, data = {}) {
+    try {
+        const response = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Capital-Helper': '1' }, body: JSON.stringify(data) });
+        const body = await response.json();
+        problem = response.ok ? '' : (body.error || 'That did not work.');
+        return response.ok ? body : null;
+    } catch (e) {
+        problem = 'The helper is not running. Open capital.bat again.';
+        return null;
+    } finally {
+        load();
+    }
+}
+function shown() {
+    const text = $('search').value.trim().toLowerCase();
+    return state.rows.filter((row) => (!onlySnap || row.snapchat) && (!onlyMissing || row.state === 'no_key')
+        && (!text || (row.name + ' ' + row.profile).toLowerCase().includes(text)));
+}
+function capitalCell(row) {
+    const label = { has_key: ['ok', 'Logged in ' + row.key], no_key: ['wait', 'No key'], no_extension: ['bad', 'Not installed'], error: ['bad', 'Could not read'] }[row.state];
+    const extra = row.result || row.detail || (row.state === 'has_key' && state.saved_key && !row.same_key ? 'Different from your saved key' : '');
+    return `<span class="${label[0]}">${esc(label[1])}</span>${extra ? `<small>${esc(extra)}</small>` : ''}`;
+}
+function licenseCell(row) {
+    const info = row.license || {};
+    if (info.error) return `<span class="bad">${esc(info.error)}</span>`;
+    if (!info.status) return '<span class="muted">—</span>';
+    const until = info.expires ? 'until ' + new Date(info.expires * 1000).toLocaleDateString() : '';
+    return `${esc(info.status)}${info.plan ? ' · ' + esc(info.plan) : ''}<small>${esc(until)}${info.credits != null ? ` · $${(Number(info.credits) / 100).toFixed(2)} left` : ''}</small>`;
+}
+// Add key works on browsers without one. Model and preset need a login and an open Snapchat.
+function usable(row) { return row.state === 'no_key' || (row.state === 'has_key' && !!row.snapchat); }
+function fill(id, first, names) {
+    const html = `<option value="">${first}</option>` + (names || []).map((name) => `<option>${esc(name)}</option>`).join('');
+    if ($(id).dataset.html === html) return;
+    const keep = $(id).value;
+    $(id).innerHTML = html;
+    $(id).dataset.html = html;
+    $(id).value = (names || []).includes(keep) ? keep : '';
+}
+function draw() {
+    const rows = shown();
+    const ready = rows.filter(usable);
+    const open = new Set(state.rows.filter(usable).map((row) => row.id));
+    const chosen = state.rows.filter((row) => picked.has(row.id));
+    const needKey = chosen.filter((row) => row.state === 'no_key').length;
+    const hasKey = chosen.filter((row) => row.state === 'has_key' && row.snapchat).length;
+    [...picked].forEach((id) => { if (!open.has(id)) picked.delete(id); });
+    const html = rows.map((row) => `<tr>
+        <td><input type="checkbox" class="pick" data-id="${esc(row.id)}" aria-label="Select ${esc(row.name)}" ${usable(row) ? '' : 'disabled'} ${picked.has(row.id) ? 'checked' : ''}></td>
+        <td><b>${esc(row.name)}</b><small>${esc(row.browser)}${row.profile !== row.name ? ' · ' + esc(row.profile) : ''}</small></td>
+        <td>${row.snapchat ? `Open<small>${esc(row.snapchat)}</small>` : '<span class="muted">Not open</span>'}</td>
+        <td>${capitalCell(row)}</td><td>${licenseCell(row)}</td>
+        <td>${row.account || row.model ? `<b>${esc(row.account || 'No account')}</b><small>Model: ${esc(row.model || '—')}</small><small>Preset: ${esc(row.preset || '—')}</small>` : '<span class="muted">Not checked</span>'}</td></tr>`).join('')
+        || `<tr><td colspan="6" class="muted">${state.busy ? 'Scanning…' : !state.manager_ok ? 'AdsPower or Linken is not running on this PC.' : state.rows.length ? 'No open browser matches. Try turning off "Snapchat open".' : 'No open browsers found.'}</td></tr>`;
+    // Only redraw on a change, so a click is never lost.
+    if (html !== drawn) { $('rows').innerHTML = html; drawn = html; }
+    $('count').textContent = `${rows.length} of ${state.rows.length} open browsers`;
+    $('all').checked = ready.length > 0 && ready.every((row) => picked.has(row.id));
+    $('all').disabled = !ready.length;
+    $('key-note').textContent = state.saved_key ? 'Saved ' + state.saved_key : 'No key saved yet';
+    $('status').textContent = problem || state.busy || state.note || '';
+    $('status').className = problem ? 'bad' : 'muted';
+    $('scan').disabled = !!state.busy;
+    fill('model', 'Keep model', state.models);
+    fill('preset', 'Keep preset', state.presets);
+    $('add').disabled = !!state.busy || !needKey || !state.saved_key;
+    $('add').textContent = `Add key to ${needKey}`;
+    $('set').disabled = !!state.busy || !hasKey || !($('model').value || $('preset').value);
+    $('set').textContent = `Set on ${hasKey}`;
+    $('check').disabled = !!state.busy || !hasKey;
+}
+async function load() {
+    try {
+        state = await (await fetch('/api/state')).json();
+        if (problem.startsWith('The helper')) problem = '';
+    } catch (e) {
+        problem = 'The helper is not running. Open capital.bat again.';
+    }
+    draw();
+}
+$('rows').addEventListener('change', (event) => {
+    if (!event.target.matches('.pick')) return;
+    event.target.checked ? picked.add(event.target.dataset.id) : picked.delete(event.target.dataset.id);
+    draw();
+});
+$('all').addEventListener('change', () => {
+    shown().filter(usable).forEach((row) => $('all').checked ? picked.add(row.id) : picked.delete(row.id));
+    draw();
+});
+$('search').addEventListener('input', draw);
+$('only-snap').addEventListener('click', () => { onlySnap = !onlySnap; $('only-snap').classList.toggle('on', onlySnap); $('only-snap').setAttribute('aria-pressed', onlySnap); draw(); });
+$('only-missing').addEventListener('click', () => { onlyMissing = !onlyMissing; $('only-missing').classList.toggle('on', onlyMissing); $('only-missing').setAttribute('aria-pressed', onlyMissing); draw(); });
+$('scan').addEventListener('click', () => post('/api/scan'));
+$('add').addEventListener('click', () => post('/api/add', { ids: [...picked], reload: $('reload').checked }));
+$('key-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (await post('/api/key', { key: $('key').value })) $('key').value = '';
+});
+['model', 'preset'].forEach((id) => $(id).addEventListener('change', draw));
+$('set').addEventListener('click', () => post('/api/settings', { ids: [...picked], model: $('model').value, preset: $('preset').value }));
+$('check').addEventListener('click', () => post('/api/settings', { ids: [...picked] }));
+load();
+setInterval(load, 1500);
+</script>
+</body>
+</html>
