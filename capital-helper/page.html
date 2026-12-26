@@ -79,7 +79,7 @@ async function post(path, data = {}) {
         problem = response.ok ? '' : (body.error || 'That did not work.');
         return response.ok ? body : null;
     } catch (e) {
-        problem = 'The helper is not running. Open capital.bat again.';
+        problem = 'The helper is not running. Open start.bat again.';
         return null;
     } finally {
         load();
@@ -149,7 +149,7 @@ async function load() {
         state = await (await fetch('/api/state')).json();
         if (problem.startsWith('The helper')) problem = '';
     } catch (e) {
-        problem = 'The helper is not running. Open capital.bat again.';
+        problem = 'The helper is not running. Open start.bat again.';
     }
     draw();
 }

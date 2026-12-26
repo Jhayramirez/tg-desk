@@ -1,8 +1,7 @@
 @echo off
 setlocal EnableDelayedExpansion
 cd /d "%~dp0"
-if not defined DESK_SCRIPT set "DESK_SCRIPT=desk.py"
-title %DESK_SCRIPT%
+title Telegram desk
 
 call :find_python
 if not defined PYEXE (
@@ -28,11 +27,11 @@ if errorlevel 1 goto fail
 call :py -m playwright install chromium
 if errorlevel 1 goto fail
 
-echo Starting %DESK_SCRIPT%...
-if "%DESK_SCRIPT%"=="desk.py" echo Open http://127.0.0.1:8765 if you want the local desk page.
-call :py %DESK_SCRIPT%
+echo Starting the desk...
+echo Open http://127.0.0.1:8765 if you want the local desk page.
+call :py desk.py
 echo.
-echo %DESK_SCRIPT% stopped.
+echo The desk stopped.
 pause
 exit /b 0
 

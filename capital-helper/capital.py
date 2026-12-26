@@ -1,6 +1,6 @@
 """Capital AI helper: list the open browsers on this PC, log Capital AI in with one key, and set its model and preset.
 
-Runs next to the Telegram desk on its own port. It never opens or closes a browser profile,
+Runs on its own from this folder. It never opens or closes a browser profile,
 and it never replaces a key that is already saved in a browser. Keys, models and presets go through
 Capital AI's own popup, opened as a background tab, the same way they are set by hand.
 """
@@ -19,10 +19,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import browsers
-import telegram
+import cdp
 
 ROOT = Path(__file__).resolve().parent
 KEY_PATH = ROOT / "capital_key.txt"
+# Where the first version of this helper kept the key.
+OLD_KEY_PATH = ROOT.parent / "capital_key.txt"
+ADSPOWER = "http://local.adspower.net:50325"
 PORT = 8770
 API = "https://api.capitalbot.ai"
 # Comes from the "key" in the extension's manifest, so it is the same in every browser.
@@ -126,14 +129,6 @@ def is_snapchat(url: str) -> bool:
     return bool(re.match(r"https?://([a-z0-9-]+\.)*snapchat\.com(/|$)", str(url or ""), re.I))
 
 
-def ads_base() -> str:
-    try:
-        config = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        config = {}
-    return str(config.get("adspower") or "http://local.adspower.net:50325").rstrip("/")
-
-
 def fill_ads_names(ids: list[str]) -> None:
     """AdsPower lists open browsers by id only. It allows about one name request per second."""
     missing = {profile for profile in ids if profile not in ADS_NAMES}
@@ -143,7 +138,7 @@ def fill_ads_names(ids: list[str]) -> None:
         rows = None
         for _ in range(3):
             try:
-                body = browsers._get(f"{ads_base()}/api/v1/user/list?page={page}&page_size=100", timeout=10) or {}
+                body = browsers._get(f"{ADSPOWER}/api/v1/user/list?page={page}&page_size=100", timeout=10) or {}
             except (urllib.error.URLError, TimeoutError, ValueError, OSError):
                 return
             time.sleep(1.2)
@@ -223,7 +218,7 @@ class Browser:
     """One debugger connection to an open browser."""
 
     def __init__(self, endpoint: str):
-        self.cdp = telegram._Cdp(telegram._browser_ws_url(endpoint), timeout=95)
+        self.cdp = cdp.Connection(cdp.browser_url(endpoint))
         self.opened: list[str] = []
 
     def __enter__(self):
@@ -247,7 +242,7 @@ class Browser:
     def run(self, target_id: str, script: str, timeout: float = 20):
         session = self.cdp.call("Target.attachToTarget", {"targetId": target_id, "flatten": True}).get("sessionId")
         try:
-            return telegram._cdp_value(self.cdp.call("Runtime.evaluate", {
+            return cdp.value(self.cdp.call("Runtime.evaluate", {
                 "expression": script, "awaitPromise": True, "returnByValue": True,
             }, session_id=session, timeout=timeout))
         finally:
@@ -327,8 +322,7 @@ def read_browser(item: dict) -> dict:
 def scan() -> None:
     set_state(busy="Looking for open browsers…", note="")
     try:
-        config = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
-        found, manager_ok = browsers.discover(config)
+        found, manager_ok = browsers.discover({"adspower": ADSPOWER})
         ads = [item["profile"] for item in found if item["browser"] == "AdsPower"]
         if any(profile not in ADS_NAMES for profile in ads):
             set_state(busy="Getting AdsPower names…")
@@ -448,7 +442,7 @@ class Handler(BaseHTTPRequestHandler):
                 state = json.loads(json.dumps(STATE))
             return self.reply(200, {**state, "saved_key": tail(saved_key()), "models": CATALOG["models"], "presets": CATALOG["presets"]})
         if self.path == "/":
-            return self.reply(200, (ROOT / "web" / "capital.html").read_bytes(), "text/html; charset=utf-8")
+            return self.reply(200, (ROOT / "page.html").read_bytes(), "text/html; charset=utf-8")
         return self.reply(404, {"error": "Not found."})
 
     def do_POST(self):
@@ -494,9 +488,24 @@ class Handler(BaseHTTPRequestHandler):
         return self.reply(404, {"error": "Not found."})
 
 
+def already_running() -> bool:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/api/state", timeout=2) as response:
+            return response.status == 200
+    except (urllib.error.URLError, OSError):
+        return False
+
+
 def main() -> None:
+    if already_running():
+        print("The Capital AI helper is already open. Showing its page.")
+        webbrowser.open(f"http://127.0.0.1:{PORT}")
+        return
+    if OLD_KEY_PATH.exists() and not KEY_PATH.exists():
+        OLD_KEY_PATH.replace(KEY_PATH)
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     print(f"Capital AI helper on http://127.0.0.1:{PORT}")
+    print("Keep this window open while you use it.")
     start_job(scan)
     threading.Thread(target=load_catalog, daemon=True).start()
     threading.Timer(1, webbrowser.open, [f"http://127.0.0.1:{PORT}"]).start()
