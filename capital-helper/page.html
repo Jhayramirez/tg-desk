@@ -58,7 +58,8 @@
         <input type="number" id="note-width" min="150" max="900" value="320" style="width:90px">
         <label for="note-height">Height</label>
         <input type="number" id="note-height" min="100" max="1500" value="600" style="width:90px">
-        <button type="submit" id="move-notes">Move all to the right</button>
+        <button type="submit" id="try-note">Try one first</button>
+        <button type="button" class="plain" id="move-notes">Move all to the right</button>
         <span id="notes-text" role="status" class="muted" style="flex: 1 1 260px"></span>
     </form>
     <div class="row" style="margin-bottom:12px">
@@ -154,8 +155,8 @@ function draw() {
         ? 'Linken answered but refused. Check that you are logged in to Linken.'
         : `${linken.windows ? `Linken is open (${linken.windows} browser windows), but its API is not answering.` : 'Linken is not answering.'} In Linken, open the gear icon, then Network, type 40080 in Api port and press Enter. Linken needs a Pro or Premium plan for this. If it already has another number, type that number here.`;
     $('notes').hidden = !linken.windows && !rows.some((row) => row.browser === 'Linken');
-    $('notes-text').textContent = state.notes || 'Moves the note box in every open Linken browser.';
-    $('move-notes').disabled = !!state.busy;
+    $('notes-text').textContent = state.notes || 'The note box must be showing. Browsers come up one by one, so leave the mouse alone until it is done. Moving it stops everything.';
+    $('try-note').disabled = $('move-notes').disabled = !!state.busy;
     $('reopen').hidden = !closed;
     $('reopen').disabled = !!state.busy;
     $('reopen').textContent = `Reopen ${closed} Linken`;
@@ -212,7 +213,9 @@ $('reopen').addEventListener('click', () => {
     const ids = state.rows.filter((row) => picked.has(row.id) && canReopen(row)).map((row) => row.id);
     if (confirm(`Close and reopen ${ids.length} Linken browser${ids.length === 1 ? '' : 's'}, one at a time? Anything running or typed there stops.`)) post('/api/reopen', { ids });
 });
-$('notes').addEventListener('submit', (event) => { event.preventDefault(); post('/api/notes', { width: $('note-width').value, height: $('note-height').value }); });
+const moveNotes = (one) => post('/api/notes', { width: $('note-width').value, height: $('note-height').value, one });
+$('notes').addEventListener('submit', (event) => { event.preventDefault(); moveNotes(true); });
+$('move-notes').addEventListener('click', () => moveNotes(false));
 $('linken').addEventListener('submit', (event) => { event.preventDefault(); post('/api/linken-port', { port: $('port').value }); });
 $('add').addEventListener('click', () => post('/api/add', { ids: [...picked], reload: $('reload').checked }));
 $('key-form').addEventListener('submit', async (event) => {

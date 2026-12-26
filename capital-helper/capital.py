@@ -531,11 +531,11 @@ def reopen_many(ids: list[str]) -> None:
         set_state(busy="")
 
 
-def move_notes(width: int, height: int) -> None:
+def move_notes(width: int, height: int, only_one: bool) -> None:
     set_state(busy="Looking for Linken notes…", notes="")
     try:
         pids = [int(row["pid"]) for row in browsers.processes() if browsers.is_window(row) and row.get("pid")]
-        said = notes.words(notes.move_all(pids, width, height, lambda text: set_state(busy=text)))
+        said = notes.words(notes.move_all(pids, width, height, only_one, lambda text: set_state(busy=text)))
     except Exception as exc:
         said = "The notes were not moved. " + str(exc)[:160]
     set_state(notes=said, busy="")
@@ -644,7 +644,7 @@ class Handler(BaseHTTPRequestHandler):
                 width = height = 0
             if not 150 <= width <= 900 or not 100 <= height <= 1500:
                 return self.reply(422, {"error": "Use a width of 150 to 900 and a height of 100 to 1500."})
-            return self.reply(200, {"ok": True}) if start_job(move_notes, width, height) else self.reply(409, busy)
+            return self.reply(200, {"ok": True}) if start_job(move_notes, width, height, body.get("one") is True) else self.reply(409, busy)
         if self.path == "/api/reopen":
             with LOCK:
                 fits = {row["id"] for row in STATE["rows"] if row["state"] == "no_port"}
