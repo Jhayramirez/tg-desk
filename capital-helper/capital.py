@@ -28,7 +28,7 @@ OLD_KEY_PATH = ROOT.parent / "capital_key.txt"
 ADSPOWER = "http://local.adspower.net:50325"
 PORT = 8770
 API = "https://api.capitalbot.ai"
-# Comes from the "key" in the extension's manifest, so it is the same in every browser.
+# The usual ID, from the "key" in the extension's manifest. A browser can install it under another one.
 EXTENSION_ID = "iifpommohcogpkehkhgfhklbglfnjdgk"
 
 LOCK = threading.Lock()
@@ -36,6 +36,8 @@ STATE: dict = {"rows": [], "busy": "", "note": "", "manager_ok": True, "linken":
 ENDPOINTS: dict[str, str] = {}
 ITEMS: dict[str, dict] = {}
 KEYS: dict[str, str] = {}
+# Browser address -> (extension ID, popup page). A browser gets a new address each time it starts.
+EXTENSIONS: dict[str, tuple[str, str]] = {}
 ADS_NAMES: dict[str, str] = {}
 LICENSES: dict[str, tuple[float, dict]] = {}
 CATALOG: dict = {"key": "", "models": [], "presets": []}
@@ -45,6 +47,25 @@ READ_JS = r"""
   if (!globalThis.chrome || !chrome.storage || !chrome.storage.local) return { ok: false };
   const data = await chrome.storage.local.get(['license_key']);
   return { ok: true, key: String(data.license_key || ''), version: chrome.runtime.getManifest().version };
+})()
+"""
+
+# Is this extension Capital AI, whatever its ID is?
+WHO_JS = r"""
+(() => {
+  if (!globalThis.chrome || !chrome.runtime || !chrome.runtime.getManifest) return null;
+  const about = chrome.runtime.getManifest();
+  const popup = String((about.action || about.browser_action || {}).default_popup || 'popup/popup.html');
+  return { ours: /capital\s*-?\s*(ai|bot)/i.test(about.name) || JSON.stringify(about).includes('capitalbot.ai'), name: about.name, popup: popup.replace(/^\//, '') };
+})()
+"""
+
+# Runs on the browser's own extensions page.
+LIST_JS = r"""
+(async () => {
+  if (!globalThis.chrome || !chrome.developerPrivate) return null;
+  const rows = await chrome.developerPrivate.getExtensionsInfo({ includeDisabled: true, includeTerminated: true });
+  return rows.map((row) => ({ id: row.id, name: row.name, on: row.state === 'ENABLED' }));
 })()
 """
 
@@ -219,7 +240,10 @@ class Browser:
     """One debugger connection to an open browser."""
 
     def __init__(self, endpoint: str):
-        self.cdp = cdp.Connection(cdp.browser_url(endpoint))
+        self.address = cdp.browser_url(endpoint)
+        self.cdp = cdp.Connection(self.address)
+        # Why Capital AI was not found, in plain words.
+        self.why = ""
         self.opened: list[str] = []
 
     def __enter__(self):
@@ -252,35 +276,111 @@ class Browser:
             except Exception:
                 pass
 
-    def extension_tab(self, path: str) -> str:
-        """A background tab inside the extension. It closes again when this connection ends."""
-        made = self.cdp.call("Target.createTarget", {"url": f"chrome-extension://{EXTENSION_ID}/{path}", "background": True})
+    def open_tab(self, url: str) -> str:
+        """A background tab. It closes again when this connection ends."""
+        extra = {}
+        try:
+            # Some browsers keep their tabs in a separate context, and the extension lives there too.
+            separate = self.cdp.call("Target.getBrowserContexts").get("browserContextIds") or []
+            home = (self.snapchat() or {}).get("browserContextId")
+            if home in separate:
+                extra = {"browserContextId": home}
+        except RuntimeError:
+            pass
+        made = self.cdp.call("Target.createTarget", {"url": url, "background": True, **extra})
         self.opened.append(str(made.get("targetId") or ""))
         return self.opened[-1]
 
-    def in_tab(self, path: str, script: str, timeout: float) -> dict:
-        tab = self.extension_tab(path)
-        for _ in range(25):
-            ready = self.run(tab, "location.protocol === 'chrome-extension:' && document.readyState === 'complete' ? 'ok' : location.protocol")
-            if ready == "ok":
-                return self.run(tab, script, timeout) or {}
+    def in_page(self, url: str, script: str, timeout: float = 20):
+        """Run a script in a new background tab. None when the browser does not open that page."""
+        tab = self.open_tab(url)
+        scheme = url.split("//")[0]
+        end = time.time() + 20
+        while time.time() < end:
+            try:
+                ready = self.run(tab, "document.readyState === 'complete' ? location.protocol : ''")
+            except RuntimeError:
+                ready = ""  # The page is still changing.
+            if ready == scheme:
+                return self.run(tab, script, timeout)
             if ready == "chrome-error:":
-                break
+                return None
             time.sleep(0.2)
-        return {"ok": False, "missing": True}
+        raise RuntimeError("It is too slow right now. Scan again.")
+
+    def try_id(self, found_id: str) -> tuple[str, str] | None:
+        about = self.in_page(f"chrome-extension://{found_id}/manifest.json", WHO_JS)
+        return (found_id, about["popup"]) if about and about.get("ours") else None
+
+    def find_extension(self) -> tuple[str, str] | None:
+        # 1. Extensions that are awake.
+        for row in self.targets():
+            match = re.match(r"chrome-extension://([a-z]{32})/", str(row.get("url")))
+            if match and row.get("type") in {"service_worker", "background_page"}:
+                try:
+                    about = self.run(row["targetId"], WHO_JS, 5)
+                except Exception:
+                    continue
+                if about and about.get("ours"):
+                    return match.group(1), about["popup"]
+        # 2. The usual ID.
+        found = self.try_id(EXTENSION_ID)
+        if found:
+            return found
+        # 3. The browser's own list of extensions.
+        try:
+            rows = self.in_page("chrome://extensions/", LIST_JS)
+        except RuntimeError:
+            rows = None
+        if rows is None:
+            self.why = "This browser does not show its extension list."
+        else:
+            named = [row for row in rows if re.search(r"capital", row["name"], re.I)]
+            for row in named:
+                found = self.try_id(row["id"]) if row["on"] else None
+                if found:
+                    return found
+            if any(not row["on"] for row in named):
+                self.why = "Capital AI is there but turned off. Turn it on in this browser's extensions page."
+            elif named:
+                self.why = "Capital AI is there, but this browser blocks its page."
+            else:
+                self.why = "Extensions seen here: " + (", ".join(row["name"][:30] for row in rows[:8]) or "none") + "."
+        # 4. The mark an extension leaves on an open Snapchat page.
+        tab = self.snapchat()
+        for found_id in self.cdp.page_extensions(tab["targetId"]) if tab else []:
+            found = self.try_id(found_id)
+            if found:
+                return found
+        return None
+
+    def extension(self) -> tuple[str, str] | None:
+        if self.address not in EXTENSIONS:
+            found = self.find_extension()
+            if not found:
+                return None
+            EXTENSIONS[self.address] = found
+        return EXTENSIONS[self.address]
 
     def read(self) -> dict:
+        found = self.extension()
+        if not found:
+            return {"ok": False, "missing": True}
         for row in self.targets():
-            if row.get("type") == "service_worker" and str(row.get("url")).startswith(f"chrome-extension://{EXTENSION_ID}/"):
+            if row.get("type") == "service_worker" and str(row.get("url")).startswith(f"chrome-extension://{found[0]}/"):
                 try:
                     return self.run(row["targetId"], READ_JS) or {}
                 except Exception:
                     break
         # The extension is asleep. This page runs none of its code.
-        return self.in_tab("manifest.json", READ_JS, 20)
+        return self.in_page(f"chrome-extension://{found[0]}/manifest.json", READ_JS) or {"ok": False}
 
     def popup(self, **job) -> dict:
-        return self.in_tab("popup/popup.html", POPUP_JS + "(" + json.dumps(job) + ")", 90)
+        found = self.extension()
+        if not found:
+            return {"ok": False, "missing": True}
+        done = self.in_page(f"chrome-extension://{found[0]}/{found[1]}", POPUP_JS + "(" + json.dumps(job) + ")", 90)
+        return done or {"ok": False, "error": "This browser did not open the Capital AI popup."}
 
 
 def read_browser(item: dict) -> dict:
@@ -313,8 +413,11 @@ def read_browser(item: dict) -> dict:
             tab = browser.snapchat()
             row["snapchat"] = str(tab.get("url") or "").split("?")[0] if tab else ""
             found = browser.read()
-        if not found.get("ok"):
+        if found.get("missing"):
             row["state"] = "no_extension"
+            row["detail"] = browser.why
+        elif not found.get("ok"):
+            row["detail"] = "Capital AI is there, but its saved key could not be read. Scan again."
         else:
             key = str(found.get("key") or "").strip()
             row["state"] = "has_key" if key else "no_key"
@@ -359,7 +462,7 @@ def login(row_id: str, reload_tab: bool) -> dict:
     with Browser(ENDPOINTS[row_id]) as browser:
         done = browser.popup(key=key)
         if done.get("missing"):
-            return {"state": "no_extension", "result": "Capital AI is not installed here."}
+            return {"state": "no_extension", "result": "Capital AI was not found here."}
         if not done.get("ok"):
             return {"result": str(done.get("error") or "The login failed.")}
         current = str(browser.read().get("key") or "")

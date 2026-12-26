@@ -47,5 +47,30 @@ class Connection:
             return reply.get("result") or {}
         raise RuntimeError("The browser did not answer in time.")
 
+    def page_extensions(self, target_id: str) -> list[str]:
+        """IDs of extensions that run a script on this page."""
+        session = self.call("Target.attachToTarget", {"targetId": target_id, "flatten": True}).get("sessionId")
+        ids: list[str] = []
+        try:
+            self.last_id += 1
+            self.ws.send(json.dumps({"id": self.last_id, "method": "Runtime.enable", "sessionId": session}))
+            end = time.time() + 5
+            while time.time() < end:
+                self.ws.settimeout(max(0.1, end - time.time()))
+                reply = json.loads(self.ws.recv())
+                if reply.get("id") == self.last_id:
+                    break
+                origin = str(((reply.get("params") or {}).get("context") or {}).get("origin") or "")
+                if reply.get("method") == "Runtime.executionContextCreated" and origin.startswith("chrome-extension://"):
+                    ids.append(origin.split("/")[2])
+        except Exception:
+            pass
+        finally:
+            try:
+                self.call("Target.detachFromTarget", {"sessionId": session})
+            except Exception:
+                pass
+        return list(dict.fromkeys(ids))
+
     def close(self) -> None:
         self.ws.close()

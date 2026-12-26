@@ -93,7 +93,7 @@ async function post(path, data = {}) {
     }
 }
 function capitalCell(row) {
-    const label = { has_key: ['ok', 'Logged in ' + row.key], no_key: ['wait', 'No key'], no_extension: ['bad', 'Not installed'], error: ['bad', 'Could not read'], no_port: ['wait', 'Not connected yet'], warmup: ['wait', 'Warming up'] }[row.state];
+    const label = { has_key: ['ok', 'Logged in ' + row.key], no_key: ['wait', 'No key'], no_extension: ['bad', 'Not found'], error: ['bad', 'Could not read'], no_port: ['wait', 'Not connected yet'], warmup: ['wait', 'Warming up'] }[row.state];
     const other = row.state === 'has_key' && state.saved_key && !row.same_key;
     return `<span class="${label[0]}">${esc(label[1])}</span>${other ? '<small>Different from your saved key</small>' : ''}`;
 }
