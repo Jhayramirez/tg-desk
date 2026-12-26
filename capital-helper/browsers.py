@@ -166,9 +166,10 @@ def linken() -> tuple[list[dict], dict]:
         address = next((one for one, cmd in ready.items() if uuid.lower() in cmd or uuid.lower().replace("-", "") in cmd), "")
         address = address or (debugger(given) if given else "") or _remembered(uuid)
         ready.pop(address, None)
+        pid = next((row.get("pid") for row in windows if uuid.lower() in row["cmd"].lower() or uuid.lower().replace("-", "") in row["cmd"].lower()), 0)
         rows.append({
             "id": "Linken:" + uuid, "browser": "Linken", "profile": str(item.get("name") or uuid),
-            "endpoint": address, "uuid": uuid, "api_port": port, "status": status,
+            "endpoint": address, "uuid": uuid, "api_port": port, "status": status, "pid": int(pid or 0),
         })
     for address in ready:
         number = address.split("/")[2].rsplit(":", 1)[-1]

@@ -21,6 +21,7 @@ from pathlib import Path
 import browsers
 import cdp
 import notes
+import reveal
 
 ROOT = Path(__file__).resolve().parent
 KEY_PATH = ROOT / "capital_key.txt"
@@ -70,6 +71,31 @@ LIST_JS = r"""
 })()
 """
 
+# Capital AI only sees the account of the Snapchat tab that is in front in its window. This switches to that
+# tab without bringing the window up. Given a tab number, it goes back to that tab instead.
+FRONT_JS = r"""
+(async (back) => {
+  if (!globalThis.chrome || !chrome.tabs) return {};
+  if (back) { try { await chrome.tabs.update(back, { active: true }); } catch (e) {} return {}; }
+  const tabs = (await chrome.tabs.query({})).filter((tab) => /^https?:\/\/([a-z0-9-]+\.)*snapchat\.com(\/|$)/i.test(tab.url || ''));
+  const chat = tabs.filter((tab) => /\/web|\/\/web\./.test(tab.url));
+  const best = chat.find((tab) => tab.active) || chat[0] || tabs.find((tab) => tab.active) || tabs[0];
+  if (!best) return {};
+  let before = 0;
+  if (!best.active) {
+    const [front] = await chrome.tabs.query({ active: true, windowId: best.windowId });
+    before = front ? front.id : 0;
+    await chrome.tabs.update(best.id, { active: true });
+  }
+  // A sleeping tab loads again when it is shown.
+  for (const end = Date.now() + 15000; Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 300))) {
+    if ((await chrome.tabs.get(best.id)).status === 'complete') break;
+  }
+  if (before || best.discarded) await new Promise((resolve) => setTimeout(resolve, 2000));
+  return { before };
+})
+"""
+
 # Runs inside Capital AI's own popup page.
 POPUP_JS = r"""
 (async (job) => {
@@ -109,11 +135,11 @@ POPUP_JS = r"""
   const ownText = (el) => [...el.childNodes].filter((node) => node.nodeType === 3).map((node) => node.textContent).join('').trim();
   const choices = (kind, name) => [...document.querySelectorAll('#' + box[kind] + ' .options li')]
     .map((li) => [li, ...li.querySelectorAll('*')].find((el) => ownText(el) === name)).filter(Boolean);
-  await until(() => $('account').value.trim() && document.querySelector('#' + box.preset + ' .options li'), 10000);
+  await until(() => $('account').value.trim() && document.querySelector('#' + box.preset + ' .options li'), 15000);
   const account = $('account').value.trim();
   const result = () => ({ ok: true, account, model: label('model'), preset: label('preset') });
   if (!job.model && !job.preset) { await sleep(800); return result(); }
-  if (!account) return problem('Capital AI does not see a Snapchat account. Make Snapchat the active tab there.');
+  if (!account) return problem('Capital AI does not see a Snapchat account.');
   for (const kind of ['model', 'preset']) {
     const name = job[kind];
     if (!name || label(kind) === name) continue;
@@ -376,6 +402,19 @@ class Browser:
         # The extension is asleep. This page runs none of its code.
         return self.in_page(f"chrome-extension://{found[0]}/manifest.json", READ_JS) or {"ok": False}
 
+    def in_extension(self, script: str):
+        found = self.extension()
+        return self.in_page(f"chrome-extension://{found[0]}/manifest.json", script, 25) if found else None
+
+    def no_account(self) -> str:
+        """Why Capital AI has no account to show, as far as the open tab tells."""
+        tab = self.snapchat()
+        if not tab:
+            return "No account: Snapchat is not open here."
+        if "/web" not in tab["url"] and "//web." not in tab["url"]:
+            return "No account: Snapchat is logged out or not on its chat page. Press Reveal to check."
+        return "No account: Capital AI is not working on this Snapchat page yet. Press Reveal, reload Snapchat, then Check current."
+
     def popup(self, **job) -> dict:
         found = self.extension()
         if not found:
@@ -409,6 +448,7 @@ def read_browser(item: dict) -> dict:
         row["detail"] = "Linken is warming this one up. Scan again when it is done." if waiting else "Select it and press Reopen to connect."
         return row
     key = ""
+    was = next((one for one in STATE["rows"] if one["id"] == row["id"]), {})
     try:
         with Browser(item["endpoint"]) as browser:
             tab = browser.snapchat()
@@ -423,6 +463,9 @@ def read_browser(item: dict) -> dict:
             key = str(found.get("key") or "").strip()
             row["state"] = "has_key" if key else "no_key"
             row["key"] = tail(key)
+            # Only the popup knows the account, so keep the one it gave last time.
+            if key and tail(key) == was.get("key"):
+                row["account"] = was.get("account") or ""
     except Exception as exc:
         row["detail"] = "Could not read this browser. " + str(exc)[:120]
     with LOCK:
@@ -479,24 +522,56 @@ def login(row_id: str, reload_tab: bool) -> dict:
 
 
 def settings(row_id: str, model: str, preset: str) -> dict:
-    """Set the model and preset, then open the popup again to see what was really saved. Blank means leave it."""
     with Browser(ENDPOINTS[row_id]) as browser:
-        if model or preset:
-            done = browser.popup(model=model, preset=preset)
-            if not done.get("ok"):
-                return {"result": str(done.get("error") or "Nothing was changed.")}
-            if done.get("loggedOut"):
-                return {"result": "Capital AI is logged out here."}
-        now = browser.popup()
-        if not now.get("ok"):
-            return {"result": str(now.get("error") or "Could not open Capital AI.")}
-        if now.get("loggedOut"):
+        try:
+            before = (browser.in_extension(FRONT_JS + "(0)") or {}).get("before")
+        except RuntimeError:
+            before = 0  # Capital AI can still work without this step.
+        try:
+            change = use_popup(browser, model, preset)
+            if "account" in change and not change["account"] or "does not see a Snapchat account" in change["result"]:
+                change = {**change, "result": browser.no_account(), "good": False}
+                change.pop("account", None)  # Keep the one from last time on the card.
+            return change
+        finally:
+            if before:
+                browser.in_extension(FRONT_JS + f"({int(before)})")
+
+
+def use_popup(browser: Browser, model: str, preset: str) -> dict:
+    """Set the model and preset, then open the popup again to see what was really saved. Blank means leave it."""
+    if model or preset:
+        done = browser.popup(model=model, preset=preset)
+        if not done.get("ok"):
+            return {"result": str(done.get("error") or "Nothing was changed.")}
+        if done.get("loggedOut"):
             return {"result": "Capital AI is logged out here."}
+    now = browser.popup()
+    if not now.get("ok"):
+        return {"result": str(now.get("error") or "Could not open Capital AI.")}
+    if now.get("loggedOut"):
+        return {"result": "Capital AI is logged out here."}
     change = {name: str(now.get(name) or "") for name in ("account", "model", "preset")}
     if not (model or preset):
         return {**change, "result": "", "good": True}
     saved = (not model or change["model"] == model) and (not preset or change["preset"] == preset)
     return {**change, "result": "Saved." if saved else "Capital AI did not keep the change.", "good": saved}
+
+
+def show(row_id: str) -> str:
+    """Bring this browser to the front. Gives back what went wrong, if anything."""
+    item = ITEMS.get(row_id)
+    if not item:
+        return "This browser is not on the list anymore. Scan again."
+    try:
+        if ENDPOINTS.get(row_id):
+            with Browser(ENDPOINTS[row_id]) as browser:
+                reveal.reveal(browser)
+        elif not item.get("pid") or not reveal.raise_window(item["pid"]):
+            return f"{item['profile']} is not connected yet, so it cannot be revealed. Reopen it first."
+    except Exception as exc:
+        return "Could not reveal it. " + str(exc)[:120]
+    return ""
 
 
 def reopen(row_id: str) -> dict:
@@ -645,6 +720,9 @@ class Handler(BaseHTTPRequestHandler):
             if not 150 <= width <= 900 or not 100 <= height <= 1500:
                 return self.reply(422, {"error": "Use a width of 150 to 900 and a height of 100 to 1500."})
             return self.reply(200, {"ok": True}) if start_job(move_notes, width, height, body.get("one") is True) else self.reply(409, busy)
+        if self.path == "/api/reveal":
+            error = show(str(body.get("id") or ""))
+            return self.reply(422, {"error": error}) if error else self.reply(200, {"ok": True})
         if self.path == "/api/reopen":
             with LOCK:
                 fits = {row["id"] for row in STATE["rows"] if row["state"] == "no_port"}

@@ -30,6 +30,7 @@
     .card header b { font-size: 19px; overflow-wrap: anywhere; }
     .card dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; margin: 0; }
     .card dt { color: var(--muted); } .card dd { margin: 0; overflow-wrap: anywhere; }
+    .card .reveal { margin-top: 12px; padding: 6px 12px; font-size: 13px; }
     .card .said { margin: 10px 0 0; }
     input[type=checkbox] { width: 20px; height: 20px; flex: none; accent-color: var(--accent); }
     .ok { color: var(--ok); } .bad { color: var(--bad); } .wait { color: var(--wait); }
@@ -130,7 +131,8 @@ function card(row) {
         <dt>Account</dt><dd>${esc(row.account || '—')}</dd>
         <dt>Model</dt><dd>${esc(row.model || '—')}</dd>
         <dt>Preset</dt><dd>${esc(row.preset || '—')}</dd></dl>
-        ${said ? `<p class="said wait">${esc(said)}</p>` : ''}</label>`;
+        ${said ? `<p class="said wait">${esc(said)}</p>` : ''}
+        <button type="button" class="plain reveal" data-reveal="${esc(row.id)}" aria-label="Reveal ${esc(row.name)}">Reveal</button></label>`;
 }
 function fill(id, first, names) {
     const html = `<option value="">${first}</option>` + (names || []).map((name) => `<option>${esc(name)}</option>`).join('');
@@ -199,6 +201,10 @@ $('cards').addEventListener('change', (event) => {
     if (!event.target.matches('.pick')) return;
     event.target.checked ? picked.add(event.target.dataset.id) : picked.delete(event.target.dataset.id);
     draw();
+});
+$('cards').addEventListener('click', (event) => {
+    const button = event.target.closest('[data-reveal]');
+    if (button) post('/api/reveal', { id: button.dataset.reveal });
 });
 function pickRows(fits) {
     picked.clear();
