@@ -327,12 +327,17 @@ def scan() -> None:
         if any(profile not in ADS_NAMES for profile in ads):
             set_state(busy="Getting AdsPower names…")
             fill_ads_names(ads)
-        rows: list[dict] = []
+        ids = {item["browser"] + ":" + item["profile"] for item in found}
+        # Browsers already on the page stay there while they are read again.
+        rows = {row["id"]: row for row in STATE["rows"] if row["id"] in ids}
+        listed = lambda: sorted(rows.values(), key=lambda one: one["name"].lower())
+        done = 0
         with ThreadPoolExecutor(max_workers=4) as pool:
             for row in pool.map(read_browser, found):
-                rows.append(row)
-                set_state(busy=f"Reading browsers… {len(rows)}/{len(found)}", rows=sorted(rows, key=lambda one: one["name"].lower()))
-        set_state(rows=sorted(rows, key=lambda one: one["name"].lower()), manager_ok=manager_ok, scanned_at=int(time.time()))
+                rows[row["id"]] = row
+                done += 1
+                set_state(busy=f"Reading browsers… {done}/{len(found)}", rows=listed())
+        set_state(rows=listed(), manager_ok=manager_ok, scanned_at=int(time.time()))
     except Exception as exc:
         set_state(note="Scan failed. " + str(exc)[:160])
     finally:

@@ -14,22 +14,25 @@
     .top { justify-content: space-between; margin-bottom: 18px; }
     .muted { color: var(--muted); }
     .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; margin-bottom: 14px; }
-    select, input[type=text], input[type=password], input[type=search] { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; font: inherit; }
-    input[type=password], input[type=search] { min-width: 260px; }
+    select, input[type=password] { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; font: inherit; }
+    input[type=password] { min-width: 260px; }
     select { max-width: 220px; }
     button { background: var(--accent); color: #191600; border: 0; border-radius: 8px; padding: 9px 14px; font: inherit; font-weight: 700; cursor: pointer; }
     button.plain { background: transparent; color: var(--text); border: 1px solid var(--line); }
-    button.on { border-color: var(--accent); color: var(--accent); }
     button:disabled { opacity: .45; cursor: default; }
     :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-    .table { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
-    table { width: 100%; border-collapse: collapse; }
-    th, td { text-align: left; padding: 11px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
-    tr:last-child td { border-bottom: 0; }
-    th { color: var(--muted); font-size: 13px; font-weight: 600; }
-    input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--accent); }
+    .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: 14px; }
+    .card { display: block; background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 16px; cursor: pointer; }
+    .card.picked { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+    .card.off { cursor: default; }
+    .card header { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+    .card header b { font-size: 19px; overflow-wrap: anywhere; }
+    .card dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; margin: 0; }
+    .card dt { color: var(--muted); } .card dd { margin: 0; overflow-wrap: anywhere; }
+    .card .said { margin: 10px 0 0; }
+    input[type=checkbox] { width: 20px; height: 20px; flex: none; accent-color: var(--accent); }
     .ok { color: var(--ok); } .bad { color: var(--bad); } .wait { color: var(--wait); }
-    td small { display: block; color: var(--muted); overflow-wrap: anywhere; }
+    small { display: block; color: var(--muted); overflow-wrap: anywhere; }
     .bar { position: fixed; inset: auto 0 0; background: var(--panel); border-top: 1px solid var(--line); padding: 14px 20px; display: flex; gap: 14px; justify-content: center; align-items: center; flex-wrap: wrap; }
 </style>
 </head>
@@ -43,17 +46,15 @@
         <span id="key-note" class="muted"></span>
     </form>
     <div class="row" style="margin-bottom:12px">
-        <input type="search" id="search" placeholder="Search session, like SRJ51" aria-label="Search session">
-        <button type="button" class="plain on" id="only-snap" aria-pressed="true">Snapchat open</button>
-        <button type="button" class="plain" id="only-missing" aria-pressed="false">Needs key</button>
+        <button type="button" class="plain" id="all">Select all</button>
+        <button type="button" class="plain" id="no-key">Select without key</button>
+        <button type="button" class="plain" id="none">Unselect</button>
         <span id="count" class="muted"></span>
     </div>
-    <div class="table"><table>
-        <thead><tr><th><input type="checkbox" id="all" aria-label="Select all shown"></th><th>Session</th><th>Snapchat</th><th>Capital AI</th><th>License</th><th>Account, model, preset</th></tr></thead>
-        <tbody id="rows"></tbody>
-    </table></div>
+    <div class="cards" id="cards"></div>
 </main>
 <div class="bar">
+    <b id="picked"></b>
     <span id="status" role="status" class="muted"></span>
     <button type="button" id="add" disabled>Add key</button>
     <label class="row"><input type="checkbox" id="reload" checked> Reload Snapchat after</label>
@@ -67,8 +68,6 @@ const $ = (id) => document.getElementById(id);
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 const picked = new Set();
 let state = { rows: [] };
-let onlySnap = true;
-let onlyMissing = false;
 let problem = '';
 let drawn = '';
 
@@ -85,15 +84,10 @@ async function post(path, data = {}) {
         load();
     }
 }
-function shown() {
-    const text = $('search').value.trim().toLowerCase();
-    return state.rows.filter((row) => (!onlySnap || row.snapchat) && (!onlyMissing || row.state === 'no_key')
-        && (!text || (row.name + ' ' + row.profile).toLowerCase().includes(text)));
-}
 function capitalCell(row) {
     const label = { has_key: ['ok', 'Logged in ' + row.key], no_key: ['wait', 'No key'], no_extension: ['bad', 'Not installed'], error: ['bad', 'Could not read'] }[row.state];
-    const extra = row.result || row.detail || (row.state === 'has_key' && state.saved_key && !row.same_key ? 'Different from your saved key' : '');
-    return `<span class="${label[0]}">${esc(label[1])}</span>${extra ? `<small>${esc(extra)}</small>` : ''}`;
+    const other = row.state === 'has_key' && state.saved_key && !row.same_key;
+    return `<span class="${label[0]}">${esc(label[1])}</span>${other ? '<small>Different from your saved key</small>' : ''}`;
 }
 function licenseCell(row) {
     const info = row.license || {};
@@ -102,8 +96,23 @@ function licenseCell(row) {
     const until = info.expires ? 'until ' + new Date(info.expires * 1000).toLocaleDateString() : '';
     return `${esc(info.status)}${info.plan ? ' · ' + esc(info.plan) : ''}<small>${esc(until)}${info.credits != null ? ` · $${(Number(info.credits) / 100).toFixed(2)} left` : ''}</small>`;
 }
-// Add key works on browsers without one. Model and preset need a login and an open Snapchat.
-function usable(row) { return row.state === 'no_key' || (row.state === 'has_key' && !!row.snapchat); }
+const canAdd = (row) => row.state === 'no_key';
+// Model and preset need a login and an open Snapchat.
+const canSet = (row) => row.state === 'has_key' && !!row.snapchat;
+const usable = (row) => row.state === 'no_key' || row.state === 'has_key';
+function card(row) {
+    const said = row.result || row.detail;
+    return `<label class="card${picked.has(row.id) ? ' picked' : ''}${usable(row) ? '' : ' off'}">
+        <header><span><b>${esc(row.name)}</b><small>${esc(row.browser)}${row.profile !== row.name ? ' · ' + esc(row.profile) : ''}</small></span>
+        <input type="checkbox" class="pick" data-id="${esc(row.id)}" aria-label="Select ${esc(row.name)}" ${usable(row) ? '' : 'disabled'} ${picked.has(row.id) ? 'checked' : ''}></header>
+        <dl><dt>Snapchat</dt><dd>${row.snapchat ? `<span class="ok">Open</span><small>${esc(row.snapchat)}</small>` : '<span class="muted">Not open</span>'}</dd>
+        <dt>Capital AI</dt><dd>${capitalCell(row)}</dd>
+        <dt>License</dt><dd>${licenseCell(row)}</dd>
+        <dt>Account</dt><dd>${esc(row.account || '—')}</dd>
+        <dt>Model</dt><dd>${esc(row.model || '—')}</dd>
+        <dt>Preset</dt><dd>${esc(row.preset || '—')}</dd></dl>
+        ${said ? `<p class="said wait">${esc(said)}</p>` : ''}</label>`;
+}
 function fill(id, first, names) {
     const html = `<option value="">${first}</option>` + (names || []).map((name) => `<option>${esc(name)}</option>`).join('');
     if ($(id).dataset.html === html) return;
@@ -113,25 +122,27 @@ function fill(id, first, names) {
     $(id).value = (names || []).includes(keep) ? keep : '';
 }
 function draw() {
-    const rows = shown();
-    const ready = rows.filter(usable);
-    const open = new Set(state.rows.filter(usable).map((row) => row.id));
-    const chosen = state.rows.filter((row) => picked.has(row.id));
-    const needKey = chosen.filter((row) => row.state === 'no_key').length;
-    const hasKey = chosen.filter((row) => row.state === 'has_key' && row.snapchat).length;
-    [...picked].forEach((id) => { if (!open.has(id)) picked.delete(id); });
-    const html = rows.map((row) => `<tr>
-        <td><input type="checkbox" class="pick" data-id="${esc(row.id)}" aria-label="Select ${esc(row.name)}" ${usable(row) ? '' : 'disabled'} ${picked.has(row.id) ? 'checked' : ''}></td>
-        <td><b>${esc(row.name)}</b><small>${esc(row.browser)}${row.profile !== row.name ? ' · ' + esc(row.profile) : ''}</small></td>
-        <td>${row.snapchat ? `Open<small>${esc(row.snapchat)}</small>` : '<span class="muted">Not open</span>'}</td>
-        <td>${capitalCell(row)}</td><td>${licenseCell(row)}</td>
-        <td>${row.account || row.model ? `<b>${esc(row.account || 'No account')}</b><small>Model: ${esc(row.model || '—')}</small><small>Preset: ${esc(row.preset || '—')}</small>` : '<span class="muted">Not checked</span>'}</td></tr>`).join('')
-        || `<tr><td colspan="6" class="muted">${state.busy ? 'Scanning…' : !state.manager_ok ? 'AdsPower or Linken is not running on this PC.' : state.rows.length ? 'No open browser matches. Try turning off "Snapchat open".' : 'No open browsers found.'}</td></tr>`;
+    const rows = state.rows;
+    const open = new Set(rows.filter(usable).map((row) => row.id));
+    // A scan fills the list bit by bit, so only forget closed browsers once it is done.
+    if (!state.busy) [...picked].forEach((id) => { if (!open.has(id)) picked.delete(id); });
+    const chosen = rows.filter((row) => picked.has(row.id));
+    const needKey = chosen.filter(canAdd).length;
+    const hasKey = chosen.filter(canSet).length;
+    const html = rows.map(card).join('')
+        || `<p class="muted">${state.busy ? 'Scanning…' : !state.manager_ok ? 'AdsPower or Linken is not running on this PC.' : 'No open browsers found.'}</p>`;
     // Only redraw on a change, so a click is never lost.
-    if (html !== drawn) { $('rows').innerHTML = html; drawn = html; }
-    $('count').textContent = `${rows.length} of ${state.rows.length} open browsers`;
-    $('all').checked = ready.length > 0 && ready.every((row) => picked.has(row.id));
-    $('all').disabled = !ready.length;
+    if (html !== drawn) {
+        const focused = document.activeElement?.dataset?.id;
+        $('cards').innerHTML = html;
+        drawn = html;
+        if (focused) [...document.querySelectorAll('.pick')].find((box) => box.dataset.id === focused)?.focus();
+    }
+    $('count').textContent = `${rows.length} open browser${rows.length === 1 ? '' : 's'}`;
+    $('picked').textContent = `${chosen.length} selected`;
+    $('all').disabled = !open.size;
+    $('no-key').disabled = !rows.some(canAdd);
+    $('none').disabled = !picked.size;
     $('key-note').textContent = state.saved_key ? 'Saved ' + state.saved_key : 'No key saved yet';
     $('status').textContent = problem || state.busy || state.note || '';
     $('status').className = problem ? 'bad' : 'muted';
@@ -153,18 +164,19 @@ async function load() {
     }
     draw();
 }
-$('rows').addEventListener('change', (event) => {
+$('cards').addEventListener('change', (event) => {
     if (!event.target.matches('.pick')) return;
     event.target.checked ? picked.add(event.target.dataset.id) : picked.delete(event.target.dataset.id);
     draw();
 });
-$('all').addEventListener('change', () => {
-    shown().filter(usable).forEach((row) => $('all').checked ? picked.add(row.id) : picked.delete(row.id));
+function pickRows(fits) {
+    picked.clear();
+    state.rows.filter(fits).forEach((row) => picked.add(row.id));
     draw();
-});
-$('search').addEventListener('input', draw);
-$('only-snap').addEventListener('click', () => { onlySnap = !onlySnap; $('only-snap').classList.toggle('on', onlySnap); $('only-snap').setAttribute('aria-pressed', onlySnap); draw(); });
-$('only-missing').addEventListener('click', () => { onlyMissing = !onlyMissing; $('only-missing').classList.toggle('on', onlyMissing); $('only-missing').setAttribute('aria-pressed', onlyMissing); draw(); });
+}
+$('all').addEventListener('click', () => pickRows(usable));
+$('no-key').addEventListener('click', () => pickRows(canAdd));
+$('none').addEventListener('click', () => pickRows(() => false));
 $('scan').addEventListener('click', () => post('/api/scan'));
 $('add').addEventListener('click', () => post('/api/add', { ids: [...picked], reload: $('reload').checked }));
 $('key-form').addEventListener('submit', async (event) => {
