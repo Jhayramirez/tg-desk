@@ -14,12 +14,13 @@
     .top { justify-content: space-between; margin-bottom: 18px; }
     .muted { color: var(--muted); }
     .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; margin-bottom: 14px; }
-    select, input[type=password] { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; font: inherit; }
+    select, input[type=password], input[type=number] { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; font: inherit; }
     input[type=password] { min-width: 260px; }
     select { max-width: 220px; }
     button { background: var(--accent); color: #191600; border: 0; border-radius: 8px; padding: 9px 14px; font: inherit; font-weight: 700; cursor: pointer; }
     button.plain { background: transparent; color: var(--text); border: 1px solid var(--line); }
     button:disabled { opacity: .45; cursor: default; }
+    [hidden] { display: none !important; }
     :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: 14px; }
     .card { display: block; background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 16px; cursor: pointer; }
@@ -45,6 +46,12 @@
         <button type="submit">Save key</button>
         <span id="key-note" class="muted"></span>
     </form>
+    <form class="panel row" id="linken" hidden>
+        <span id="linken-text" style="flex: 1 1 420px"></span>
+        <label for="port">Api port</label>
+        <input type="number" id="port" min="1" max="65535" value="40080" style="width:110px">
+        <button type="submit">Connect Linken</button>
+    </form>
     <div class="row" style="margin-bottom:12px">
         <button type="button" class="plain" id="all">Select all</button>
         <button type="button" class="plain" id="no-key">Select without key</button>
@@ -56,6 +63,7 @@
 <div class="bar">
     <b id="picked"></b>
     <span id="status" role="status" class="muted"></span>
+    <button type="button" id="reopen" hidden>Reopen</button>
     <button type="button" id="add" disabled>Add key</button>
     <label class="row"><input type="checkbox" id="reload" checked> Reload Snapchat after</label>
     <select id="model" aria-label="Model"></select>
@@ -85,7 +93,7 @@ async function post(path, data = {}) {
     }
 }
 function capitalCell(row) {
-    const label = { has_key: ['ok', 'Logged in ' + row.key], no_key: ['wait', 'No key'], no_extension: ['bad', 'Not installed'], error: ['bad', 'Could not read'] }[row.state];
+    const label = { has_key: ['ok', 'Logged in ' + row.key], no_key: ['wait', 'No key'], no_extension: ['bad', 'Not installed'], error: ['bad', 'Could not read'], no_port: ['wait', 'Not connected yet'], warmup: ['wait', 'Warming up'] }[row.state];
     const other = row.state === 'has_key' && state.saved_key && !row.same_key;
     return `<span class="${label[0]}">${esc(label[1])}</span>${other ? '<small>Different from your saved key</small>' : ''}`;
 }
@@ -99,13 +107,14 @@ function licenseCell(row) {
 const canAdd = (row) => row.state === 'no_key';
 // Model and preset need a login and an open Snapchat.
 const canSet = (row) => row.state === 'has_key' && !!row.snapchat;
-const usable = (row) => row.state === 'no_key' || row.state === 'has_key';
+const canReopen = (row) => row.state === 'no_port';
+const usable = (row) => canAdd(row) || canReopen(row) || row.state === 'has_key';
 function card(row) {
     const said = row.result || row.detail;
     return `<label class="card${picked.has(row.id) ? ' picked' : ''}${usable(row) ? '' : ' off'}">
         <header><span><b>${esc(row.name)}</b><small>${esc(row.browser)}${row.profile !== row.name ? ' · ' + esc(row.profile) : ''}</small></span>
         <input type="checkbox" class="pick" data-id="${esc(row.id)}" aria-label="Select ${esc(row.name)}" ${usable(row) ? '' : 'disabled'} ${picked.has(row.id) ? 'checked' : ''}></header>
-        <dl><dt>Snapchat</dt><dd>${row.snapchat ? `<span class="ok">Open</span><small>${esc(row.snapchat)}</small>` : '<span class="muted">Not open</span>'}</dd>
+        <dl><dt>Snapchat</dt><dd>${row.snapchat ? `<span class="ok">Open</span><small>${esc(row.snapchat)}</small>` : `<span class="muted">${['no_port', 'warmup'].includes(row.state) ? '—' : 'Not open'}</span>`}</dd>
         <dt>Capital AI</dt><dd>${capitalCell(row)}</dd>
         <dt>License</dt><dd>${licenseCell(row)}</dd>
         <dt>Account</dt><dd>${esc(row.account || '—')}</dd>
@@ -128,7 +137,16 @@ function draw() {
     if (!state.busy) [...picked].forEach((id) => { if (!open.has(id)) picked.delete(id); });
     const chosen = rows.filter((row) => picked.has(row.id));
     const needKey = chosen.filter(canAdd).length;
+    const closed = chosen.filter(canReopen).length;
     const hasKey = chosen.filter(canSet).length;
+    const linken = state.linken || { ok: true };
+    $('linken').hidden = !!state.busy || linken.ok;
+    $('linken-text').textContent = linken.problem === 'refused'
+        ? 'Linken answered but refused. Check that you are logged in to Linken.'
+        : `${linken.windows ? `Linken is open (${linken.windows} browser windows), but its API is not answering.` : 'Linken is not answering.'} In Linken, open the gear icon, then Network, type 40080 in Api port and press Enter. Linken needs a Pro or Premium plan for this. If it already has another number, type that number here.`;
+    $('reopen').hidden = !closed;
+    $('reopen').disabled = !!state.busy;
+    $('reopen').textContent = `Reopen ${closed} Linken`;
     const html = rows.map(card).join('')
         || `<p class="muted">${state.busy ? 'Scanning…' : !state.manager_ok ? 'AdsPower or Linken is not running on this PC.' : 'No open browsers found.'}</p>`;
     // Only redraw on a change, so a click is never lost.
@@ -178,6 +196,11 @@ $('all').addEventListener('click', () => pickRows(usable));
 $('no-key').addEventListener('click', () => pickRows(canAdd));
 $('none').addEventListener('click', () => pickRows(() => false));
 $('scan').addEventListener('click', () => post('/api/scan'));
+$('reopen').addEventListener('click', () => {
+    const ids = state.rows.filter((row) => picked.has(row.id) && canReopen(row)).map((row) => row.id);
+    if (confirm(`Close and reopen ${ids.length} Linken browser${ids.length === 1 ? '' : 's'}, one at a time? Anything running or typed there stops.`)) post('/api/reopen', { ids });
+});
+$('linken').addEventListener('submit', (event) => { event.preventDefault(); post('/api/linken-port', { port: $('port').value }); });
 $('add').addEventListener('click', () => post('/api/add', { ids: [...picked], reload: $('reload').checked }));
 $('key-form').addEventListener('submit', async (event) => {
     event.preventDefault();

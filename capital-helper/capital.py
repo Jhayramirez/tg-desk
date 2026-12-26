@@ -1,6 +1,6 @@
 """Capital AI helper: list the open browsers on this PC, log Capital AI in with one key, and set its model and preset.
 
-Runs on its own from this folder. It never opens or closes a browser profile,
+Runs on its own from this folder. It only closes and reopens a browser when "Reopen" is pressed for it,
 and it never replaces a key that is already saved in a browser. Keys, models and presets go through
 Capital AI's own popup, opened as a background tab, the same way they are set by hand.
 """
@@ -32,8 +32,9 @@ API = "https://api.capitalbot.ai"
 EXTENSION_ID = "iifpommohcogpkehkhgfhklbglfnjdgk"
 
 LOCK = threading.Lock()
-STATE: dict = {"rows": [], "busy": "", "note": "", "manager_ok": True, "scanned_at": 0}
+STATE: dict = {"rows": [], "busy": "", "note": "", "manager_ok": True, "linken": {"ok": True}, "scanned_at": 0}
 ENDPOINTS: dict[str, str] = {}
+ITEMS: dict[str, dict] = {}
 KEYS: dict[str, str] = {}
 ADS_NAMES: dict[str, str] = {}
 LICENSES: dict[str, tuple[float, dict]] = {}
@@ -284,7 +285,7 @@ class Browser:
 
 def read_browser(item: dict) -> dict:
     row = {
-        "id": item["browser"] + ":" + item["profile"],
+        "id": item["id"],
         "browser": item["browser"],
         "name": ADS_NAMES.get(item["profile"], item["profile"]) if item["browser"] == "AdsPower" else item["profile"],
         "profile": item["profile"],
@@ -297,6 +298,15 @@ def read_browser(item: dict) -> dict:
         "preset": "",
         "detail": "",
     }
+    with LOCK:
+        ITEMS[row["id"]] = item
+        ENDPOINTS[row["id"]] = item["endpoint"]
+        KEYS[row["id"]] = ""
+    if not item["endpoint"]:
+        waiting = item.get("status") == "warmup"
+        row["state"] = "warmup" if waiting else "no_port"
+        row["detail"] = "Linken is warming this one up. Scan again when it is done." if waiting else "Select it and press Reopen to connect."
+        return row
     key = ""
     try:
         with Browser(item["endpoint"]) as browser:
@@ -312,7 +322,6 @@ def read_browser(item: dict) -> dict:
     except Exception as exc:
         row["detail"] = "Could not read this browser. " + str(exc)[:120]
     with LOCK:
-        ENDPOINTS[row["id"]] = item["endpoint"]
         KEYS[row["id"]] = key
     row["license"] = license_info(key)
     row["same_key"] = bool(key) and key == saved_key()
@@ -322,12 +331,13 @@ def read_browser(item: dict) -> dict:
 def scan() -> None:
     set_state(busy="Looking for open browsers…", note="")
     try:
-        found, manager_ok = browsers.discover({"adspower": ADSPOWER})
+        found, manager_ok, linken = browsers.discover(ADSPOWER)
+        set_state(linken=linken)
         ads = [item["profile"] for item in found if item["browser"] == "AdsPower"]
         if any(profile not in ADS_NAMES for profile in ads):
             set_state(busy="Getting AdsPower names…")
             fill_ads_names(ads)
-        ids = {item["browser"] + ":" + item["profile"] for item in found}
+        ids = {item["id"] for item in found}
         # Browsers already on the page stay there while they are read again.
         rows = {row["id"]: row for row in STATE["rows"] if row["id"] in ids}
         listed = lambda: sorted(rows.values(), key=lambda one: one["name"].lower())
@@ -383,6 +393,38 @@ def settings(row_id: str, model: str, preset: str) -> dict:
         return {**change, "result": "", "good": True}
     saved = (not model or change["model"] == model) and (not preset or change["preset"] == preset)
     return {**change, "result": "Saved." if saved else "Capital AI did not keep the change.", "good": saved}
+
+
+def reopen(row_id: str) -> dict:
+    item = ITEMS[row_id]
+    address = browsers.reopen(item["uuid"], item["api_port"])
+    time.sleep(4)  # Let its tabs load first.
+    row = read_browser({**item, "endpoint": address})
+    return {**row, "result": "Reopened." if row["snapchat"] else "Reopened. Open Snapchat here, then scan again.", "good": True}
+
+
+def reopen_many(ids: list[str]) -> None:
+    """One at a time, and stop at the first problem so the other browsers stay open."""
+    good = 0
+    try:
+        for number, row_id in enumerate(ids, 1):
+            set_state(busy=f"Reopening Linken browsers… {number}/{len(ids)}")
+            try:
+                change = reopen(row_id)
+            except Exception as exc:
+                change = {"result": str(exc)[:160]}
+            fine = change.pop("good", False)
+            good += fine
+            with LOCK:
+                for row in STATE["rows"]:
+                    if row["id"] == row_id:
+                        row.update(change)
+            if not fine:
+                break
+        left = len(ids) - number
+        set_state(note=f"Reopened {good} of {len(ids)}." + (f" Stopped at a problem, so {left} stayed open as they were." if not fine and left else ""))
+    finally:
+        set_state(busy="")
 
 
 def run_many(title: str, ids: list[str], work, *args) -> None:
@@ -475,6 +517,19 @@ class Handler(BaseHTTPRequestHandler):
                 for row in STATE["rows"]:
                     row["same_key"] = KEYS.get(row["id"]) == key
             return self.reply(200, {"ok": True, "license": info})
+        if self.path == "/api/linken-port":
+            port = str(body.get("port") or "").strip()
+            if not port.isdigit() or not 1 <= int(port) <= 65535:
+                return self.reply(422, {"error": "Type the Api port number from Linken's settings."})
+            browsers.PORT_PATH.write_text(port, encoding="utf-8")
+            return self.reply(200, {"ok": True}) if start_job(scan) else self.reply(409, busy)
+        if self.path == "/api/reopen":
+            with LOCK:
+                fits = {row["id"] for row in STATE["rows"] if row["state"] == "no_port"}
+            ids = [row_id for row_id in dict.fromkeys(map(str, body.get("ids") or [])) if row_id in fits]
+            if not ids:
+                return self.reply(422, {"error": "None of the selected browsers needs reopening."})
+            return self.reply(200, {"ok": True}) if start_job(reopen_many, ids) else self.reply(409, busy)
         if self.path in {"/api/add", "/api/settings"}:
             adding = self.path == "/api/add"
             with LOCK:

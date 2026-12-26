@@ -4,17 +4,17 @@ from __future__ import annotations
 
 import json
 import time
-import urllib.request
 
 from websocket import create_connection
+
+import browsers
 
 
 def browser_url(endpoint: str) -> str:
     """AdsPower gives the websocket address directly. Linken gives the debug port."""
     if endpoint.startswith(("ws://", "wss://")):
         return endpoint
-    with urllib.request.urlopen(endpoint.rstrip("/") + "/json/version", timeout=5) as response:
-        return str(json.loads(response.read().decode())["webSocketDebuggerUrl"])
+    return str(browsers._get(endpoint.rstrip("/") + "/json/version", timeout=5)["webSocketDebuggerUrl"])
 
 
 def value(result: dict):
