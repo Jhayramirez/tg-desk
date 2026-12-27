@@ -126,7 +126,7 @@ const usable = (row) => canAdd(row) || canReopen(row) || row.state === 'has_key'
 function card(row) {
     const said = row.result || row.detail;
     return `<label class="card${picked.has(row.id) ? ' picked' : ''}${usable(row) ? '' : ' off'}">
-        <header><span><b>${esc(row.name)}</b><small>${esc(row.browser)}${row.profile !== row.name ? ' · ' + esc(row.profile) : ''}</small></span>
+        <header><span><b>${esc(row.name)}</b><small>${esc(row.browser)}${row.profile !== row.name ? ' · ' + esc(row.profile) : ''}</small>${row.no_name ? `<small class="wait">${esc(row.no_name)}</small>` : ''}</span>
         <input type="checkbox" class="pick" data-id="${esc(row.id)}" aria-label="Select ${esc(row.name)}" ${usable(row) ? '' : 'disabled'} ${picked.has(row.id) ? 'checked' : ''}></header>
         <dl><dt>Snapchat</dt><dd>${row.snapchat ? `<span class="ok">Open</span><small>${esc(row.snapchat)}</small>` : `<span class="muted">${['no_port', 'warmup'].includes(row.state) ? '—' : 'Not open'}</span>`}</dd>
         <dt>Capital AI</dt><dd>${capitalCell(row)}</dd>

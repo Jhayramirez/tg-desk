@@ -451,6 +451,7 @@ def read_browser(item: dict) -> dict:
         "browser": item["browser"],
         "name": ADS_NAMES.get(item["profile"], item["profile"]) if item["browser"] == "AdsPower" else item["profile"],
         "profile": item["profile"],
+        "no_name": item.get("no_name", ""),
         "snapchat": "",
         "state": "error",
         "key": "",

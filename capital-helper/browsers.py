@@ -16,6 +16,7 @@ LINKEN_PORT = 40080
 ROOT = Path(__file__).resolve().parent
 PORT_PATH = ROOT / "linken_port.txt"
 SAVED_PATH = ROOT / "linken_browsers.json"
+NAMES_PATH = ROOT / "linken_names.json"
 OPEN = {"running", "automationrunning", "warmup", "started", "open"}
 # These calls stay on this PC, so a proxy set in Windows must not catch them.
 LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -146,6 +147,37 @@ def _sessions(ports: list[int]) -> tuple[int, list[dict], str]:
     return 0, [], problem
 
 
+def folder(cmd: str) -> str:
+    """The end of the profile folder this window uses."""
+    found = re.search(r'--user-data-dir="?(.*?)(?="|\s--|$)', cmd)
+    return "\\".join([part for part in re.split(r"[\\/]", found.group(1).strip()) if part][-2:]) if found else ""
+
+
+def titles(pids: list[int]) -> dict[int, str]:
+    """The text in each window's title bar."""
+    if sys.platform != "win32" or not pids:
+        return {}
+    try:
+        import notes
+
+        return {one["pid"]: one["title"] for one in notes.main_windows(notes.Windows(), pids) if one["title"]}
+    except Exception:
+        return {}  # Only used for names, so the scan goes on without it.
+
+
+def _names(sessions: list[dict]) -> dict[str, str]:
+    """Session names by uuid. Linken only lists the desktop that is showing, so names from other desktops are kept."""
+    saved = _read(NAMES_PATH)
+    saved = saved if isinstance(saved, dict) else {}
+    names = {**saved, **{str(one["uuid"]): str(one["name"]) for one in sessions if one.get("uuid") and one.get("name")}}
+    if names != saved:
+        try:
+            NAMES_PATH.write_text(json.dumps(names), encoding="utf-8")
+        except OSError:
+            pass
+    return names
+
+
 def linken() -> tuple[list[dict], dict]:
     """Every open Linken session. One without an endpoint is open, but Linken gave no way to connect to it."""
     running = processes()
@@ -154,7 +186,16 @@ def linken() -> tuple[list[dict], dict]:
     wanted = saved_port if isinstance(saved_port, int) else LINKEN_PORT
     port, sessions, problem = _sessions([wanted, LINKEN_PORT] + [one for row in running if row not in windows for one in row["ports"]])
     # Windows that can already be connected to, by debugger address.
-    ready = {address: row["cmd"].lower() for row in windows for one in row["ports"] for address in [debugger(one)] if address}
+    ready = {address: row for row in windows for one in row["ports"] for address in [debugger(one)] if address}
+    title = titles([int(row["pid"]) for row in windows if row.get("pid")])
+    names = _names(sessions)
+    has = lambda row, uuid: uuid.lower() in row["cmd"].lower() or uuid.lower().replace("-", "") in row["cmd"].lower()
+
+    def by_title(name: str) -> str:
+        """The one window with exactly this name in its title bar, when only one open session has the name."""
+        same = [one for one in sessions if one.get("name") == name and str(one.get("status") or "").lower() in OPEN]
+        fits = [address for address, row in ready.items() if name in re.split(r"\s+[-–—|]\s+", title.get(int(row.get("pid") or 0), "").strip())]
+        return fits[0] if name and len(same) == len(fits) == 1 else ""
 
     rows = []
     for item in sessions:
@@ -163,17 +204,28 @@ def linken() -> tuple[list[dict], dict]:
         if not uuid or status not in OPEN:
             continue
         given = item.get("debug_port") or item.get("debugPort")
-        address = next((one for one, cmd in ready.items() if uuid.lower() in cmd or uuid.lower().replace("-", "") in cmd), "")
-        address = address or (debugger(given) if given else "") or _remembered(uuid)
+        address = next((one for one, row in ready.items() if has(row, uuid)), "")
+        address = address or (debugger(given) if given else "") or _remembered(uuid) or by_title(str(item.get("name") or ""))
         ready.pop(address, None)
-        pid = next((row.get("pid") for row in windows if uuid.lower() in row["cmd"].lower() or uuid.lower().replace("-", "") in row["cmd"].lower()), 0)
+        pid = next((row.get("pid") for row in windows if has(row, uuid)), 0)
         rows.append({
             "id": "Linken:" + uuid, "browser": "Linken", "profile": str(item.get("name") or uuid),
             "endpoint": address, "uuid": uuid, "api_port": port, "status": status, "pid": int(pid or 0),
         })
-    for address in ready:
+    saved = _read(SAVED_PATH)
+    reopened = {address: uuid for uuid, address in saved.items()} if isinstance(saved, dict) else {}
+    for address, row in ready.items():
         number = address.split("/")[2].rsplit(":", 1)[-1]
-        rows.append({"id": "Linken:port:" + number, "browser": "Linken", "profile": "Linken port " + number, "endpoint": address})
+        uuid = next((one for one in names if has(row, one)), "") or reopened.get(address, "")
+        if uuid in names:
+            rows.append({"id": "Linken:" + uuid, "browser": "Linken", "profile": names[uuid], "endpoint": address})
+            continue
+        why = f"Linken lists {len(sessions)} sessions, but none could be matched to this window." if port else "Linken's API is not answering, and names come from there."
+        clues = ["Window: " + title.get(int(row.get("pid") or 0), "-"), "Folder: " + (folder(row["cmd"]) or "-")]
+        rows.append({
+            "id": "Linken:port:" + number, "browser": "Linken", "profile": "Linken port " + number, "endpoint": address,
+            "no_name": "No session name. " + why + " " + " · ".join(clues),
+        })
     return rows, {"ok": bool(port), "port": port or wanted, "problem": problem, "windows": len(windows)}
 
 
