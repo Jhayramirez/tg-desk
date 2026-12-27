@@ -175,7 +175,7 @@ function draw() {
         drawn = html;
         if (focused) [...document.querySelectorAll('.pick')].find((box) => box.dataset.id === focused)?.focus();
     }
-    $('count').textContent = `${rows.length} open browser${rows.length === 1 ? '' : 's'}`;
+    $('count').textContent = `${rows.length} open browser${rows.length === 1 ? '' : 's'}${linken.hidden ? `. ${linken.hidden} more running in Linken, but no window found for ${linken.hidden === 1 ? 'it' : 'them'} on this PC` : ''}`;
     $('picked').textContent = `${chosen.length} selected`;
     $('all').disabled = !open.size;
     $('no-key').disabled = !rows.some(canAdd);

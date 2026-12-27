@@ -466,6 +466,9 @@ def read_browser(item: dict) -> dict:
         ITEMS[row["id"]] = item
         ENDPOINTS[row["id"]] = item["endpoint"]
         KEYS[row["id"]] = ""
+    if not item["endpoint"] and not item.get("uuid"):
+        row["detail"] = "Open, but there is no way to connect to it."
+        return row
     if not item["endpoint"]:
         waiting = item.get("status") == "warmup"
         row["state"] = "warmup" if waiting else "no_port"

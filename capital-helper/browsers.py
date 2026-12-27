@@ -179,7 +179,10 @@ def _names(sessions: list[dict]) -> dict[str, str]:
 
 
 def linken() -> tuple[list[dict], dict]:
-    """Every open Linken session. One without an endpoint is open, but Linken gave no way to connect to it."""
+    """The Linken browsers open on this PC. One without an endpoint is open, but there is no way to connect to it yet.
+
+    Linken also calls a session running when its window is on another PC, so its word alone is not enough.
+    """
     running = processes()
     windows = [row for row in running if is_window(row)]
     saved_port = _read(PORT_PATH)
@@ -197,7 +200,7 @@ def linken() -> tuple[list[dict], dict]:
         fits = [address for address, row in ready.items() if name in re.split(r"\s+[-–—|]\s+", title.get(int(row.get("pid") or 0), "").strip())]
         return fits[0] if name and len(same) == len(fits) == 1 else ""
 
-    rows = []
+    rows, unsure = [], []
     for item in sessions:
         uuid = str(item.get("uuid") or "")
         status = str(item.get("status") or "").lower()
@@ -208,10 +211,25 @@ def linken() -> tuple[list[dict], dict]:
         address = address or (debugger(given) if given else "") or _remembered(uuid) or by_title(str(item.get("name") or ""))
         ready.pop(address, None)
         pid = next((row.get("pid") for row in windows if has(row, uuid)), 0)
-        rows.append({
+        (rows if address or pid else unsure).append({
             "id": "Linken:" + uuid, "browser": "Linken", "profile": str(item.get("name") or uuid),
             "endpoint": address, "uuid": uuid, "api_port": port, "status": status, "pid": int(pid or 0),
         })
+    # Windows here that no session was found for and that cannot be connected to.
+    matched = {row["pid"] for row in rows}
+    closed = [row for row in windows if int(row.get("pid") or 0) not in matched and not any(debugger(one) for one in row["ports"])]
+    hidden = 0
+    if not running or len(unsure) <= len(closed):
+        rows += unsure  # Each of these can be one of those windows, or Windows did not say what is open.
+    else:
+        hidden = len(unsure)
+        for row in closed:
+            pid = int(row.get("pid") or 0)
+            rows.append({
+                "id": f"Linken:window:{pid}", "browser": "Linken", "profile": title.get(pid) or "Linken window", "endpoint": "", "pid": pid,
+                "no_name": "This window could not be matched to a Linken session. Folder: " + (folder(row["cmd"]) or "-"),
+            })
+
     saved = _read(SAVED_PATH)
     reopened = {address: uuid for uuid, address in saved.items()} if isinstance(saved, dict) else {}
     for address, row in ready.items():
@@ -226,7 +244,7 @@ def linken() -> tuple[list[dict], dict]:
             "id": "Linken:port:" + number, "browser": "Linken", "profile": "Linken port " + number, "endpoint": address,
             "no_name": "No session name. " + why + " " + " · ".join(clues),
         })
-    return rows, {"ok": bool(port), "port": port or wanted, "problem": problem, "windows": len(windows)}
+    return rows, {"ok": bool(port), "port": port or wanted, "problem": problem, "windows": len(windows), "hidden": hidden}
 
 
 def reopen(uuid: str, port: int) -> str:
